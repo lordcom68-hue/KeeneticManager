@@ -892,79 +892,84 @@ class Database:
             )
         )
 
-        with self.connection() as connection:
-            current = connection.execute(
-                """
-                SELECT credential_ref
-                FROM routers
-                WHERE id = ?
-                """,
-                (router_id,),
-            ).fetchone()
+        old_reference = ""
+        new_reference = ""
+        old_secret: str | None = None
+        secret_changed = False
+        secret_deleted = False
 
-            if current is None:
-                raise ValueError(
-                    "Роутер с указанным ID не найден."
+        # Keep credential rollback outside the SQLite context: commit itself
+        # can fail after all statements have succeeded.
+        try:
+            with self.connection() as connection:
+                current = connection.execute(
+                    """
+                    SELECT credential_ref
+                    FROM routers
+                    WHERE id = ?
+                    """,
+                    (router_id,),
+                ).fetchone()
+
+                if current is None:
+                    raise ValueError(
+                        "Роутер с указанным ID не найден."
+                    )
+
+                self.ensure_keendns_available(
+                    connection,
+                    keendns,
+                    exclude_router_id=router_id,
                 )
 
-            self.ensure_keendns_available(
-                connection,
-                keendns,
-                exclude_router_id=router_id,
-            )
+                old_reference = str(
+                    current["credential_ref"] or ""
+                ).strip()
+                new_reference = old_reference
 
-            old_reference = str(
-                current["credential_ref"] or ""
-            ).strip()
-            new_reference = old_reference
-            old_secret: str | None = None
-            secret_changed = False
-            secret_deleted = False
-
-            if clear_password:
-                new_reference = ""
-
-                if old_reference:
-                    old_secret = self.credential_store.get_password(
-                        old_reference,
-                        required=False,
-                    )
-                    self.credential_store.delete_password(
-                        old_reference,
-                        missing_ok=True,
-                    )
-                    secret_deleted = True
-
-            elif password is not None:
-                new_secret = str(password)
-
-                if new_secret:
-                    if not new_reference:
-                        new_reference = (
-                            self.credential_store.new_reference()
-                        )
-                    old_secret = self.credential_store.get_password(
-                        new_reference,
-                        required=False,
-                    )
-                    self.credential_store.set_password(
-                        new_reference,
-                        new_secret,
-                    )
-                    secret_changed = True
-                elif old_reference:
-                    old_secret = self.credential_store.get_password(
-                        old_reference,
-                        required=False,
-                    )
-                    self.credential_store.delete_password(
-                        old_reference,
-                        missing_ok=True,
-                    )
+                if clear_password:
                     new_reference = ""
-                    secret_deleted = True
 
-            try:
+                    if old_reference:
+                        old_secret = self.credential_store.get_password(
+                            old_reference,
+                            required=False,
+                        )
+                        self.credential_store.delete_password(
+                            old_reference,
+                            missing_ok=True,
+                        )
+                        secret_deleted = True
+
+                elif password is not None:
+                    new_secret = str(password)
+
+                    if new_secret:
+                        if not new_reference:
+                            new_reference = (
+                                self.credential_store.new_reference()
+                            )
+                        old_secret = self.credential_store.get_password(
+                            new_reference,
+                            required=False,
+                        )
+                        self.credential_store.set_password(
+                            new_reference,
+                            new_secret,
+                        )
+                        secret_changed = True
+                    elif old_reference:
+                        old_secret = self.credential_store.get_password(
+                            old_reference,
+                            required=False,
+                        )
+                        self.credential_store.delete_password(
+                            old_reference,
+                            missing_ok=True,
+                        )
+                        new_reference = ""
+                        secret_deleted = True
+
                 cursor = connection.execute(
                     """
                     UPDATE routers
@@ -997,31 +1002,31 @@ class Database:
                         "Роутер с указанным ID не найден."
                     )
 
-            except Exception:
-                if secret_changed:
+        except Exception:
+            if secret_changed:
+                try:
+                    if old_secret is None:
+                        self.credential_store.delete_password(
+                            new_reference,
+                            missing_ok=True,
+                        )
+                    else:
+                        self.credential_store.set_password(
+                            new_reference,
+                            old_secret,
+                        )
+                except CredentialStoreError:
+                    pass
+            elif secret_deleted and old_reference:
+                if old_secret is not None:
                     try:
-                        if old_secret is None:
-                            self.credential_store.delete_password(
-                                new_reference,
-                                missing_ok=True,
-                            )
-                        else:
-                            self.credential_store.set_password(
-                                new_reference,
-                                old_secret,
-                            )
+                        self.credential_store.set_password(
+                            old_reference,
+                            old_secret,
+                        )
                     except CredentialStoreError:
                         pass
-                elif secret_deleted and old_reference:
-                    if old_secret is not None:
-                        try:
-                            self.credential_store.set_password(
-                                old_reference,
-                                old_secret,
-                            )
-                        except CredentialStoreError:
-                            pass
-                raise
+            raise
 
     def update_router_status(
         self,
@@ -1099,35 +1104,39 @@ class Database:
         self,
         router_id: int,
     ) -> None:
-        with self.connection() as connection:
-            row = connection.execute(
-                """
-                SELECT credential_ref
-                FROM routers
-                WHERE id = ?
-                """,
-                (router_id,),
-            ).fetchone()
+        reference = ""
+        old_secret: str | None = None
+        secret_deleted = False
 
-            if row is None:
-                return
+        try:
+            with self.connection() as connection:
+                row = connection.execute(
+                    """
+                    SELECT credential_ref
+                    FROM routers
+                    WHERE id = ?
+                    """,
+                    (router_id,),
+                ).fetchone()
 
-            reference = str(
-                row["credential_ref"] or ""
-            ).strip()
-            old_secret: str | None = None
+                if row is None:
+                    return
 
-            if reference:
-                old_secret = self.credential_store.get_password(
-                    reference,
-                    required=False,
-                )
-                self.credential_store.delete_password(
-                    reference,
-                    missing_ok=True,
-                )
+                reference = str(
+                    row["credential_ref"] or ""
+                ).strip()
 
-            try:
+                if reference:
+                    old_secret = self.credential_store.get_password(
+                        reference,
+                        required=False,
+                    )
+                    self.credential_store.delete_password(
+                        reference,
+                        missing_ok=True,
+                    )
+                    secret_deleted = True
+
                 connection.execute(
                     """
                     DELETE FROM routers
@@ -1155,13 +1164,13 @@ class Database:
                             int(remaining["id"]),
                         ),
                     )
-            except Exception:
-                if reference and old_secret is not None:
-                    try:
-                        self.credential_store.set_password(
-                            reference,
-                            old_secret,
-                        )
-                    except CredentialStoreError:
-                        pass
-                raise
+        except Exception:
+            if secret_deleted and old_secret is not None:
+                try:
+                    self.credential_store.set_password(
+                        reference,
+                        old_secret,
+                    )
+                except CredentialStoreError:
+                    pass
+            raise

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 import re
 from typing import Any
 
@@ -195,7 +196,7 @@ class ClientCard(QFrame):
             self.port_button
         )
 
-        speed_row.setStyleSheet(
+        set_adaptive_style(speed_row,
             """
             QFrame#wifiClientSpeedRow {
                 background: rgba(11, 18, 32, 46);
@@ -306,7 +307,7 @@ class ClientCard(QFrame):
                 "idle": ("#64748b", "#94a3b8"),
             }
             fill, border = colors[status]
-            self.activity.setStyleSheet(
+            set_adaptive_style(self.activity,
                 f"background:{fill};"
                 f"border:1px solid {border};"
                 "border-radius:6px;"
@@ -325,7 +326,7 @@ class ClientCard(QFrame):
             self.badge.property("badge_style")
             != badge_style
         ):
-            self.badge.setStyleSheet(
+            set_adaptive_style(self.badge,
                 badge_style
             )
             self.badge.setProperty(

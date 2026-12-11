@@ -107,7 +107,7 @@ class RouterAddressLinkTests(unittest.TestCase):
             "https://home.keenetic.pro",
         )
 
-    def test_explicit_http_or_https_is_preserved(self) -> None:
+    def test_remote_address_with_path_is_not_an_admin_link(self) -> None:
         link = RouterAddressLink(
             "KeenDNS",
             "https",
@@ -116,10 +116,9 @@ class RouterAddressLinkTests(unittest.TestCase):
             "http://router.example:8080/path"
         )
 
-        self.assertEqual(
-            link.web_url,
-            "http://router.example:8080/path",
-        )
+        self.assertFalse(link.can_open)
+        link.set_address("http://router.example:8080")
+        self.assertEqual(link.web_url, "https://router.example:8080")
 
     def test_ipv6_is_wrapped_in_brackets(self) -> None:
         link = RouterAddressLink(

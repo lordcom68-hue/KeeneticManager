@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import ipaddress
+from ui.web_style import set_adaptive_style
 from typing import Any
 
 from PySide6.QtWidgets import (
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.services.router_endpoint import parse_endpoint
 from ui.message_boxes import ask_yes_no
 
 
@@ -120,7 +121,7 @@ class AddRouterDialog(QDialog):
             "и не записывается в SQLite."
         )
         self.password_storage_label.setWordWrap(True)
-        self.password_storage_label.setStyleSheet(
+        set_adaptive_style(self.password_storage_label,
             "color: palette(mid);"
         )
 
@@ -130,7 +131,7 @@ class AddRouterDialog(QDialog):
         )
 
         self.error_label = QLabel()
-        self.error_label.setStyleSheet(
+        set_adaptive_style(self.error_label,
             "color: #fb7185;"
         )
         self.error_label.setWordWrap(True)
@@ -314,23 +315,13 @@ class AddRouterDialog(QDialog):
             )
             return
 
-        if local_ip:
-            try:
-                ipaddress.ip_address(local_ip)
-            except ValueError:
-                self.show_error(
-                    "Локальный IP имеет неверный формат. "
-                    "Пример: 192.168.1.1"
-                )
-                return
-
-        if keendns and (
-            " " in keendns
-            or "." not in keendns
-        ):
-            self.show_error(
-                "Введите корректный KeenDNS-адрес."
-            )
+        if local_ip and parse_endpoint(local_ip, remote=False) is None:
+            self.show_error("Введите локальный IP, при необходимости с портом. "
+                            "Пример: 192.168.1.1:8080 или https://[fd00::1]:8443.")
+            return
+        if keendns and parse_endpoint(keendns, remote=True) is None:
+            self.show_error("Введите домен KeenDNS без пути и параметров. "
+                            "Например: домен.keenetic.pro:8443.")
             return
 
         if (

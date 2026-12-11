@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from typing import Any
 
 from PySide6.QtCore import (
@@ -494,7 +495,7 @@ class PortOverview(QWidget):
             340,
             72,
         )
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QWidget#portOverview {
                 background: transparent;

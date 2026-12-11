@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from core.services.router_endpoint import is_keenetic_version, parse_endpoint
 from core.app_version import APP_USER_AGENT
 from core.rci.diagnostics import DiagnosticCollector, sanitize_value
 from core.services.errors import (
@@ -315,7 +316,22 @@ class RciTransport:
         )
 
         if response.status_code == 200:
-            return
+            # An unauthenticated or already-open management session is allowed.
+            # A captive portal/proxy returning 200 is not proof of a router.
+            if "html" not in response.headers.get("Content-Type", "").lower():
+                version = self._raw_request(
+                    session=session, method="GET", url=f"{base_url}/rci/show/version",
+                    timeout=self.timeout, verify_ssl=verify_ssl, phase="auth_identity",
+                    endpoint="show/version", attempt=1,
+                )
+                if version.status_code == 200:
+                    try:
+                        identity = version.json()
+                    except (ValueError, RecursionError):
+                        identity = None
+                    if is_keenetic_version(identity):
+                        return
+            raise KeeneticConnectionError("Веб-сервер ответил, но служба Keenetic не подтверждена.")
 
         if response.status_code != 401:
             raise KeeneticConnectionError(
@@ -359,7 +375,7 @@ class RciTransport:
                 "Неверный логин или пароль."
             )
 
-        if not auth_response.ok:
+        if not (200 <= auth_response.status_code < 300):
             raise KeeneticAuthenticationError(
                 "Авторизация не выполнена. "
                 f"HTTP-код: {auth_response.status_code}."
@@ -527,7 +543,7 @@ class RciTransport:
                     json=json_payload,
                     timeout=max(0.5, float(timeout)),
                     verify=self.verify_ssl,
-                    allow_redirects=True,
+                    allow_redirects=False,
                 )
             except requests.Timeout as error:
                 last_error = error
@@ -596,6 +612,16 @@ class RciTransport:
 
             last_status = response.status_code
 
+            if 300 <= response.status_code < 400:
+                message = "RCI вернул перенаправление; используйте конечный адрес роутера."
+                self._mark_failure(phase="rci", method=method, endpoint=endpoint,
+                                   url=url, attempt=attempt, status_code=last_status,
+                                   message=message)
+                if required:
+                    raise KeeneticConnectionError(message)
+                return None
+
+
             if response.status_code in (401, 403):
                 self._mark_failure(
                     phase="rci",
@@ -628,7 +654,7 @@ class RciTransport:
                     return response
                 return None
 
-            if not response.ok:
+            if not (200 <= response.status_code < 300):
                 optional_not_found = bool(
                     response.status_code == 404
                     and method.upper() == "GET"
@@ -698,7 +724,8 @@ class RciTransport:
                     details={
                         "status_code": response.status_code,
                         "connection_type": self.connection_type,
-                        "response": response.text[:1000],
+                        # An HTML/JSON error page may echo configuration or credentials.
+                        # Retain status + endpoint, never the raw body in exported diagnostics.
                         "attempt": attempt,
                     },
                 )
@@ -808,7 +835,7 @@ class RciTransport:
                 json=json_payload,
                 timeout=max(0.5, float(timeout)),
                 verify=verify_ssl,
-                allow_redirects=True,
+                allow_redirects=False,
             )
         except requests.Timeout as error:
             self._mark_failure(
@@ -848,8 +875,13 @@ class RciTransport:
             )
             raise KeeneticConnectionError(str(error)) from error
 
+        if 300 <= response.status_code < 400:
+            message = "Служба авторизации вернула перенаправление. Укажите конечный адрес или KeenDNS."
+            self._mark_failure(phase=phase, method=method, endpoint=endpoint, url=url,
+                               attempt=attempt, status_code=response.status_code, message=message)
+            raise KeeneticConnectionError(message)
         if (
-            response.ok
+            200 <= response.status_code < 300
             or (
                 phase == "auth_probe"
                 and response.status_code == 401
@@ -1132,27 +1164,16 @@ class RciTransport:
         keendns: str | None,
         connection_mode: str,
     ) -> list[tuple[str, str]]:
-        local_ip = (local_ip or "").strip()
-        keendns = self.normalize_host(keendns or "")
-        candidates: list[tuple[str, str]] = []
-
-        if connection_mode in ("auto", "local") and local_ip:
-            # Локальный интерфейс Keenetic всегда открываем по HTTP.
-            # Предварительная попытка HTTPS на моделях, которые
-            # молча отбрасывают TCP/443, задерживала подключение на
-            # полный сетевой тайм-аут. Схема, случайно введённая в
-            # поле адреса, удаляется build_url и не меняет контракт.
-            candidates.append(
-                (self.build_url(local_ip, "http"), "Локальная сеть")
-            )
-
-        if connection_mode in ("auto", "keendns") and keendns:
-            # Удалённый KeenDNS использует только защищённый HTTPS.
-            candidates.append(
-                (self.build_url(keendns, "https"), "KeenDNS")
-            )
-
-        return self.remove_duplicates(candidates)
+        candidates = []
+        if connection_mode in ("auto", "local"):
+            local = parse_endpoint(local_ip, remote=False)
+            if local:
+                candidates.append((local.url, "Локальная сеть"))
+        if connection_mode in ("auto", "keendns"):
+            remote = parse_endpoint(keendns, remote=True)
+            if remote:
+                candidates.append((remote.url, "KeenDNS"))
+        return candidates
 
     @staticmethod
     def create_password_hash(
@@ -1196,14 +1217,8 @@ class RciTransport:
 
     @staticmethod
     def should_verify_ssl(base_url: str) -> bool:
-        parsed = urlparse(base_url)
-        host = parsed.hostname or ""
-
-        try:
-            ipaddress.ip_address(host)
-            return False
-        except ValueError:
-            return True
+        # Never disable PKI checks, even for numeric HTTPS addresses.
+        return True
 
     @staticmethod
     def remove_duplicates(

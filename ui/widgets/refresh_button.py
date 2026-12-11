@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import web_mode
 from PySide6.QtCore import QByteArray, QRectF
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -54,9 +55,9 @@ class RefreshToolButton(QToolButton):
         if not self.isEnabled():
             color = "#64748b"
         elif self.underMouse() or self.hasFocus():
-            color = "#ffffff"
+            color = "#005f90" if web_mode() else "#ffffff"
         else:
-            color = "#cbd5e1"
+            color = "#0078ae" if web_mode() else "#cbd5e1"
 
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" '
@@ -92,9 +93,9 @@ class AddToolButton(QToolButton):
         if not self.isEnabled():
             color = QColor("#64748b")
         elif self.underMouse() or self.hasFocus():
-            color = QColor("#ffffff")
+            color = QColor("#005f90" if web_mode() else "#ffffff")
         else:
-            color = QColor("#cbd5e1")
+            color = QColor("#0078ae" if web_mode() else "#cbd5e1")
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)

@@ -95,7 +95,7 @@ class RciTransportTests(unittest.TestCase):
                     keendns="router.keenetic.pro",
                     connection_mode="local",
                 ),
-                [("http://192.168.1.1", "Локальная сеть")],
+                [("https://192.168.1.1", "Локальная сеть")],
             )
             self.assertEqual(
                 transport.build_candidates(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import html
-import ipaddress
+from core.services.router_endpoint import parse_endpoint
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QUrl, Signal
@@ -270,56 +270,10 @@ class RouterAddressLink(QLabel):
         address: object,
         default_scheme: str,
     ) -> QUrl:
-        raw = str(address or "").strip()
-        scheme = str(
-            default_scheme or ""
-        ).strip().lower()
-
-        if (
-            not raw
-            or scheme not in {
-                "http",
-                "https",
-            }
-        ):
+        if default_scheme not in {"http", "https"}:
             return QUrl()
-
-        if "://" in raw:
-            candidate = raw
-        else:
-            candidate_host = raw
-
-            # QUrl требует квадратные скобки вокруг IPv6-хоста.
-            try:
-                ip_value = ipaddress.ip_address(
-                    raw.strip("[]")
-                )
-            except ValueError:
-                ip_value = None
-
-            if (
-                ip_value is not None
-                and ip_value.version == 6
-            ):
-                candidate_host = (
-                    f"[{ip_value.compressed}]"
-                )
-
-            candidate = (
-                f"{scheme}://{candidate_host}"
-            )
-
-        url = QUrl(candidate)
-
-        if (
-            not url.isValid()
-            or url.scheme().lower()
-            not in {"http", "https"}
-            or not url.host()
-        ):
-            return QUrl()
-
-        return url
+        endpoint = parse_endpoint(address, remote=default_scheme == "https")
+        return QUrl(endpoint.url) if endpoint else QUrl()
 
 
 class RouterAddressLinks(QWidget):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 import ipaddress
 from datetime import datetime
 from typing import Any
@@ -2442,7 +2443,7 @@ class InternetTab(QWidget):
 
         root.addWidget(scroll)
 
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QFrame#internetSummaryCard,
             QFrame#internetManagementCard {

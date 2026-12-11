@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import DAY, web_mode
 from PySide6.QtCore import (
     QEasingCurve,
     QPoint,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
 
 
 ROUTER_STATUS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+ROUTER_DETAIL_ROLE = ROUTER_STATUS_ROLE + 1
 
 
 class RouterItemDelegate(QStyledItemDelegate):
@@ -50,6 +52,7 @@ class RouterItemDelegate(QStyledItemDelegate):
         "offline": QColor("#FB7185"),
         "checking": QColor("#FBBF24"),
         "unknown": QColor("#64748B"),
+        "authentication": QColor("#FBBF24"),
     }
 
     def paint(
@@ -149,16 +152,23 @@ class RouterItemDelegate(QStyledItemDelegate):
         )
 
         painter.save()
-        painter.setPen(option.palette.color(color_role))
-        painter.setFont(option.font)
-        painter.drawText(
-            text_rect,
-            int(
-                Qt.AlignmentFlag.AlignVCenter
-                | Qt.AlignmentFlag.AlignLeft
-            ),
-            text,
-        )
+        painter.setPen(QColor("#143e54") if selected and web_mode() else option.palette.color(color_role))
+        font = option.font
+        subtitle = str(index.data(ROUTER_DETAIL_ROLE) or "")
+        font.setBold(bool(subtitle))
+        painter.setFont(font)
+        flags = int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        name_rect = text_rect.adjusted(0, 0, 0, -16) if subtitle else text_rect
+        painter.drawText(name_rect, flags, painter.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, max(1, text_rect.width())))
+        if subtitle:
+            font.setBold(False)
+            font.setPixelSize(11)
+            painter.setFont(font)
+            painter.setPen(QColor("#405766" if web_mode() else "#bed0dd"))
+            painter.drawText(text_rect.adjusted(0, 23, 0, -2), flags,
+                             painter.fontMetrics().elidedText(subtitle, Qt.TextElideMode.ElideRight,
+                                                              max(1, text_rect.width())))
         painter.restore()
 
         if fade_drag_source:
@@ -239,6 +249,8 @@ class RouterItemDelegate(QStyledItemDelegate):
     ) -> None:
         normalized = self.normalize_status(state)
         color = self.status_color(normalized)
+        if web_mode():
+            color = QColor(DAY.get(color.name(), color.name()))
         center = rect.center()
 
         painter.save()
@@ -304,6 +316,7 @@ class RouterItemDelegate(QStyledItemDelegate):
             "offline",
             "checking",
             "unknown",
+            "authentication",
         }:
             return normalized
 
@@ -343,7 +356,7 @@ class RouterItemDelegate(QStyledItemDelegate):
             size.width()
             + self.HANDLE_WIDTH
             + self.STATUS_WIDTH,
-            max(size.height(), 34),
+            max(size.height(), 48 if index.data(ROUTER_DETAIL_ROLE) else 34),
         )
 
 

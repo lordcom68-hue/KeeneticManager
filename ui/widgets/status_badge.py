@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QWidget
 
@@ -35,7 +36,7 @@ class StatusBadge(QFrame):
 
         self.setObjectName("statusBadge")
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setStyleSheet("QFrame#statusBadge { background: transparent; border: none; }")
+        set_adaptive_style(self, "QFrame#statusBadge { background: transparent; border: none; }")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -45,7 +46,7 @@ class StatusBadge(QFrame):
         self.dot.setFixedSize(8, 8)
 
         self.text_label = QLabel(self)
-        self.text_label.setStyleSheet(
+        set_adaptive_style(self.text_label,
             "color:#cbd5e1; background:transparent; border:none;"
             "font-size:11px; font-weight:700;"
         )
@@ -64,7 +65,7 @@ class StatusBadge(QFrame):
             str(self._state or "").strip().lower(),
             self.STATE_COLORS["unknown"],
         )
-        self.dot.setStyleSheet(
+        set_adaptive_style(self.dot,
             f"background:{color}; border:none; border-radius:4px;"
         )
 

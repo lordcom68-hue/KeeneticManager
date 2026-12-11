@@ -277,7 +277,7 @@ class RouterSwitchingTests(unittest.TestCase):
         self.assertEqual(clear_calls, [])
         self.assertEqual(harness.router_title.text, "Второй")
         self.assertEqual(harness.router_title.tooltip, "Второй")
-        self.assertEqual(harness.status_label.text, "● Online")
+        self.assertEqual(harness.status_label.text, "● Сессия открыта")
 
     def test_tab_pages_are_never_detached_into_windows(self) -> None:
         tabs = RemovalTrackingTabWidget()

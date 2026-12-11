@@ -1,3 +1,6 @@
+from ui.web_style import set_adaptive_style, web_mode
+from ui.theme import apply_application_theme
+from ui.widgets.workspace import DashboardGrid, FleetOverview, Workspace
 import math
 import os
 import sqlite3
@@ -6,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TypedDict
 
-from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -53,6 +56,7 @@ from core.services.rescue_mode_service import (
     RescueModeService,
 )
 from core.services.traffic_service import TrafficService
+from core.services.router_endpoint import parse_endpoint
 from ui.dialogs.add_router_dialog import AddRouterDialog
 from ui.dialogs.firmware_inspection_dialog import (
     FirmwareComparisonDialog,
@@ -86,6 +90,7 @@ from ui.widgets.port_overview import PortOverview
 from ui.widgets.internet_tab import InternetTab
 from ui.widgets.router_list import (
     ROUTER_STATUS_ROLE as ROUTER_LIST_STATUS_ROLE,
+    ROUTER_DETAIL_ROLE,
     RouterListWidget,
 )
 from ui.widgets.router_action_panel import (
@@ -372,6 +377,7 @@ class MainWindow(QMainWindow):
 
         # Левая панель
         left_panel = QWidget()
+        left_panel.setObjectName("fleetSidebar")
         left_layout = QVBoxLayout(left_panel)
         self.left_panel_layout = left_layout
 
@@ -381,7 +387,7 @@ class MainWindow(QMainWindow):
         left_header_layout.setSpacing(6)
 
         left_title = QLabel("Роутеры", left_header)
-        left_title.setStyleSheet(
+        set_adaptive_style(left_title,
             "font-size: 20px; font-weight: bold;"
         )
 
@@ -434,7 +440,7 @@ class MainWindow(QMainWindow):
             self.auto_refresh_enabled
         )
         self.auto_refresh_checkbox.setToolTip(
-            "Периодически обновляет полные данные только у "
+            "Обновляет данные только у "
             "подключённых роутеров. Проверка доступности "
             "настраивается отдельно."
         )
@@ -490,7 +496,9 @@ class MainWindow(QMainWindow):
         )
 
         self.router_list = RouterListWidget()
-        self.router_list.setMinimumWidth(300)
+        self.router_list.setObjectName("fleetList")
+        self.router_list.setAccessibleName("Сохранённые роутеры")
+        self.router_list.setMinimumWidth(235)
 
         self.router_action_panel = RouterMonitorActionPanel(
             left_panel
@@ -527,6 +535,12 @@ class MainWindow(QMainWindow):
 
         left_layout.addWidget(left_header)
         left_layout.addWidget(self.search_input)
+        self.poll_options = QPushButton("Параметры мониторинга")
+        self.poll_options.setCheckable(True)
+        self.poll_options.setToolTip("Частота обновления и фоновая проверка доступности")
+        self.poll_options.toggled.connect(self.monitor_controls.setVisible)
+        self.monitor_controls.hide()
+        left_layout.addWidget(self.poll_options)
         left_layout.addWidget(self.monitor_controls)
         left_layout.addWidget(self.router_list, 1)
         left_layout.addWidget(self.router_action_panel)
@@ -582,6 +596,7 @@ class MainWindow(QMainWindow):
         self.router_title = QLabel(
             "Выберите роутер"
         )
+        self.router_title.setTextFormat(Qt.TextFormat.PlainText)
         self.router_title.setObjectName("routerTitle")
         # A long user-defined router name must not enlarge the header's
         # minimum width and squeeze the rescue-mode controls out of reach.
@@ -663,7 +678,7 @@ class MainWindow(QMainWindow):
             | Qt.AlignmentFlag.AlignVCenter,
         )
 
-        dashboard = QWidget()
+        dashboard = DashboardGrid()
         dashboard_layout = QGridLayout(dashboard)
         dashboard_layout.setContentsMargins(0, 0, 0, 0)
         dashboard_layout.setHorizontalSpacing(14)
@@ -851,34 +866,7 @@ class MainWindow(QMainWindow):
             self.ports_container
         )
 
-        dashboard_layout.addWidget(
-            device_card,
-            0,
-            0,
-            1,
-            2,
-        )
-        dashboard_layout.addWidget(
-            internet_card,
-            1,
-            0,
-            1,
-            2,
-        )
-        dashboard_layout.addWidget(
-            wifi_card,
-            2,
-            0,
-            1,
-            2,
-        )
-        dashboard_layout.addWidget(
-            ports_card,
-            3,
-            0,
-            1,
-            2,
-        )
+        dashboard.configure_cards(device_card, internet_card, wifi_card, ports_card)
 
         dashboard_scroll = QScrollArea()
         dashboard_scroll.setWidgetResizable(True)
@@ -973,10 +961,14 @@ class MainWindow(QMainWindow):
             self.settings_tab,
             self.journal_tab,
         ]
+        self.fleet_overview = FleetOverview()
+        self.fleet_overview.connect_requested.connect(self.connect_selected_router)
+        self.fleet_overview.add_requested.connect(self.open_add_router_dialog)
         self.disconnected_tab_widgets = [
             (
                 self.settings_tab
                 if title == "Настройки"
+                else self.fleet_overview if title == self.TAB_TITLES[0]
                 else self.create_router_disconnected_page()
             )
             for title in self.tab_titles
@@ -1021,10 +1013,17 @@ class MainWindow(QMainWindow):
         splitter.setSizes([330, 1170])
         splitter.setStretchFactor(1, 1)
 
-        self.setCentralWidget(splitter)
+        splitter.setChildrenCollapsible(False)
+        self.workspace = Workspace(splitter, "web" if web_mode() else "night")
+        self.workspace.section_requested.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.workspace.set_section)
+        self.workspace.appearance_requested.connect(self.toggle_workspace_theme)
+        self.tabs.tabBar().hide()
+        self.journal_tab_button.hide()
+        self.setCentralWidget(self.workspace)
         self.set_router_content_connected(False)
 
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QToolButton#routerHeaderAction {
                 color: #cbd5e1;
@@ -1149,7 +1148,7 @@ class MainWindow(QMainWindow):
             QLabel#emptyInternetState {
                 font-size: 16px;
                 font-weight: 600;
-                min-height: 150px;
+                min-height: 52px;
             }
 
             QFrame#detailedConnectionCard {
@@ -1219,6 +1218,23 @@ class MainWindow(QMainWindow):
         # Цвета и оформление задаются глобальной темой
         # приложения в main.py. Окно не фиксирует белый фон.
         self.statusBar().showMessage("Готово")
+
+    def toggle_workspace_theme(self):
+        mode = "night" if web_mode() else "web"
+        self.settings.setValue("workspace/appearance", mode)
+        self.settings.sync()
+        apply_application_theme(QApplication.instance(), mode)
+        self.workspace.update_mode(mode)
+
+    def update_fleet_overview(self):
+        if not hasattr(self, "fleet_overview"):
+            return
+        rid = self.get_selected_router_id()
+        selected = next((r for r in self.routers if r["id"] == rid), None)
+        self.fleet_overview.update_state(self.routers, selected, self.router_reachability,
+                                        self.reachability_checkbox.isChecked(),
+                                        self.router_monitor_ui_state(rid),
+                                        bool(self.search_input.text().strip()))
 
     def create_router_disconnected_page(
         self,
@@ -2082,6 +2098,15 @@ class MainWindow(QMainWindow):
             self.get_selected_router_id()
         )
 
+        if selected_router_id is None:
+            try:
+                selected_router_id = int(self.settings.value("workspace/last_router_id", 0))
+            except (TypeError, ValueError):
+                selected_router_id = None
+        def fingerprint(r):
+            return r.get("local_ip"), r.get("keendns"), r.get("connection_mode")
+        previous_profiles = {r["id"]: fingerprint(r) for r in self.routers}
+
         try:
             self.routers = (
                 self.database.get_routers()
@@ -2095,6 +2120,11 @@ class MainWindow(QMainWindow):
             )
             self.routers = []
 
+        unchanged = {r["id"] for r in self.routers
+                     if previous_profiles.get(r["id"]) == fingerprint(r)}
+        for mapping in (self.router_reachability, self.router_reachable_address):
+            for rid in set(mapping) - unchanged:
+                mapping.pop(rid, None)
         self.persisted_router_status = {
             int(router["id"]): bool(
                 router.get("status")
@@ -2112,10 +2142,10 @@ class MainWindow(QMainWindow):
             if router_id in active_ids
         }
 
-        self.display_routers(
-            self.routers,
-            selected_router_id=selected_router_id,
-        )
+        if self.search_input.text().strip():
+            self.filter_routers(self.search_input.text())
+        else:
+            self.display_routers(self.routers, selected_router_id=selected_router_id)
 
         if hasattr(
             self,
@@ -2135,6 +2165,7 @@ class MainWindow(QMainWindow):
         routers: list[dict],
         selected_router_id: int | None = None,
     ) -> None:
+        blocker = QSignalBlocker(self.router_list)
         self.router_list.clear()
         selected_row = -1
         visible_ids = {
@@ -2206,74 +2237,7 @@ class MainWindow(QMainWindow):
             item_flags &= ~Qt.ItemFlag.ItemIsDropEnabled
             item.setFlags(item_flags)
 
-            tooltip_parts = []
-
-            if router.get("local_ip"):
-                tooltip_parts.append(
-                    f"Локальный IP: "
-                    f"{router['local_ip']}"
-                )
-
-            if router.get("keendns"):
-                tooltip_parts.append(
-                    f"KeenDNS: {router['keendns']}"
-                )
-
-            if router.get("group_name"):
-                tooltip_parts.append(
-                    f"Группа: "
-                    f"{router['group_name']}"
-                )
-
-            checks_enabled = bool(
-                self.reachability_checkbox.isChecked()
-            )
-
-            if not checks_enabled:
-                tooltip_parts.insert(
-                    0,
-                    "Проверка доступности приостановлена",
-                )
-            elif reachability is True:
-                tooltip_parts.insert(
-                    0,
-                    "Статус: доступен",
-                )
-            elif reachability is False:
-                tooltip_parts.insert(
-                    0,
-                    "Статус: недоступен",
-                )
-            else:
-                tooltip_parts.insert(
-                    0,
-                    "Статус: проверка...",
-                )
-
-            checked_address = (
-                self.router_reachable_address.get(
-                    router_id
-                )
-            )
-
-            if checked_address:
-                tooltip_parts.append(
-                    f"Доступен через: "
-                    f"{checked_address}"
-                )
-
-            tooltip_parts.append(
-                (
-                    "Порядок: перетащите за шеститочечную "
-                    "ручку слева."
-                    if reordering_enabled
-                    else "Изменение порядка доступно без поиска."
-                )
-            )
-
-            item.setToolTip(
-                "\n".join(tooltip_parts)
-            )
+            self._describe_router_row(item, router, status_state)
 
             self.router_list.addItem(item)
 
@@ -2288,8 +2252,35 @@ class MainWindow(QMainWindow):
         elif self.router_list.count() > 0:
             self.router_list.setCurrentRow(0)
 
-        else:
-            self.clear_router_information()
+        del blocker
+        self.router_selected(self.router_list.currentItem(), None)
+        self.update_fleet_overview()
+
+    def _describe_router_row(self, item, profile, state):
+        rid = int(profile["id"])
+        # An auth failure is actionable and different from an unreachable host.
+        auth = self.last_monitor_results.get(rid)
+        if (state != "offline" and rid in self.router_monitors
+                and getattr(auth, "connection_state", "") == "authentication_required"):
+            state = "authentication"
+        words = {"online": "В сети", "offline": "Недоступен с этого ПК",
+                 "checking": "Проверка…", "unknown": "Проверка приостановлена",
+                 "authentication": "Требуется вход"}
+        route = self.router_reachable_address.get(rid, "")
+        subtitle = words[state]
+        if state == "online" and route:
+            remote = parse_endpoint(profile.get("keendns"), remote=True)
+            subtitle += " · " + ("KeenDNS" if remote and route == remote.url else "Локально")
+        item.setData(self.ROUTER_STATUS_ROLE, state)
+        item.setData(ROUTER_DETAIL_ROLE, subtitle)
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{profile['name']}. {subtitle}")
+        details = [str(profile["name"]), subtitle]
+        for key, name in (("local_ip", "Локальный IP"), ("keendns", "KeenDNS"), ("group_name", "Группа")):
+            if profile.get(key):
+                details.append(f"{name}: {profile[key]}")
+        if state == "online" and route:
+            details.append(f"Доступен через: {route}")
+        item.setToolTip("\n".join(details))
 
     def save_router_order(
         self,
@@ -2371,6 +2362,7 @@ class MainWindow(QMainWindow):
         state: str,
     ) -> None:
         self.router_action_panel.set_state(state)
+        self.update_fleet_overview()
         self._update_router_management_actions()
         self._update_global_router_actions()
 
@@ -2389,8 +2381,10 @@ class MainWindow(QMainWindow):
 
     def router_monitor_ui_state(
         self,
-        router_id: int,
+        router_id: int | None,
     ) -> str:
+        if router_id is None:
+            return "none"
         normalized = int(router_id)
 
         if normalized in self.stopping_router_monitors:
@@ -2468,13 +2462,13 @@ class MainWindow(QMainWindow):
 
     def _update_global_router_actions(self) -> None:
         active_count = len(self.router_monitors)
-        self.refresh_button.setEnabled(active_count > 0)
+        self.refresh_button.setEnabled(active_count > 0 or bool(self.routers and self.reachability_checkbox.isChecked()))
         self.refresh_button.setToolTip(
             (
                 "Обновить все подключённые роутеры "
                 f"({active_count})"
                 if active_count
-                else "Нет подключённых роутеров для обновления"
+                else "Проверить доступность сохранённых роутеров"
             )
         )
 
@@ -2686,10 +2680,10 @@ class MainWindow(QMainWindow):
         current: QListWidgetItem | None,
         previous: QListWidgetItem | None,
     ) -> None:
-        self.router_connection_controller.router_selected(
-            current,
-            previous,
-        )
+        self.router_connection_controller.router_selected(current, previous)
+        if current is not None and not self.search_input.text().strip():
+            self.settings.setValue("workspace/last_router_id", current.data(self.ROUTER_ID_ROLE))
+        self.update_fleet_overview()
 
     def show_router_information(
         self,
@@ -2702,26 +2696,7 @@ class MainWindow(QMainWindow):
             self.journal_tab.set_router(
                 router_id if router_id > 0 else None
             )
-        monitor_result = self.connection_results.get(
-            router_id
-        )
-        known_online = bool(
-            (
-                monitor_result is not None
-                and getattr(
-                    monitor_result,
-                    "success",
-                    False,
-                )
-            )
-            or self.router_reachability.get(router_id)
-            is True
-        )
-        status_text = (
-            "● Online"
-            if known_online
-            else "● Не подключён"
-        )
+        status_text = "● Сессия открыта" if preserve_live_content else "Сессия не открыта"
 
         router_title = str(
             router.get("name") or "Без названия"
@@ -2999,6 +2974,7 @@ class MainWindow(QMainWindow):
             self.internet_connections_layout.removeWidget(
                 card
             )
+            card.hide()
             card.deleteLater()
 
         self.internet_connection_cards = {}
@@ -3007,6 +2983,7 @@ class MainWindow(QMainWindow):
             self.internet_connections_layout.removeWidget(
                 self.internet_connection_empty_label
             )
+            self.internet_connection_empty_label.hide()
             self.internet_connection_empty_label.deleteLater()
             self.internet_connection_empty_label = None
 
@@ -4259,6 +4236,7 @@ class MainWindow(QMainWindow):
             self.wifi_networks_layout.removeWidget(
                 card
             )
+            card.hide()
             card.deleteLater()
 
         self.wifi_network_cards = {}
@@ -4286,6 +4264,7 @@ class MainWindow(QMainWindow):
 
         for card in cards.values():
             self.ports_layout.removeWidget(card)
+            card.hide()
             card.deleteLater()
 
         self.port_cards = {}
@@ -4429,6 +4408,7 @@ class MainWindow(QMainWindow):
 
             card = self.port_cards.pop(key)
             self.ports_layout.removeWidget(card)
+            card.hide()
             card.deleteLater()
 
         ordered_keys = list(incoming.keys())
@@ -4514,6 +4494,7 @@ class MainWindow(QMainWindow):
             self.wifi_networks_layout.removeWidget(
                 card
             )
+            card.hide()
             card.deleteLater()
 
         ordered_cards = []
@@ -4610,6 +4591,7 @@ class MainWindow(QMainWindow):
             self.internet_connections_layout.removeWidget(
                 card
             )
+            card.hide()
             card.deleteLater()
 
         if not incoming_ids:
@@ -4708,9 +4690,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.set_router_content_connected(True)
 
-        self.status_label.setText(
-            "● Online"
-        )
+        self.status_label.setText("● Сессия открыта")
         self.set_router_monitor_ui_state("connected")
 
         connected_url = (
@@ -5269,6 +5249,8 @@ class MainWindow(QMainWindow):
         *,
         checks_enabled: bool = True,
     ) -> str:
+        if not checks_enabled:
+            return "unknown"
         if state is True:
             return "online"
 
@@ -5280,6 +5262,11 @@ class MainWindow(QMainWindow):
             if checks_enabled
             else "unknown"
         )
+
+    @Slot(int, int, bool, str)
+    def router_observation(self, rid, generation, online, address):
+        if self.router_status_worker.is_current(rid, generation):
+            self.router_connection_controller.reachability_changed(rid, online, address)
 
     def router_reachability_changed(
         self,
@@ -5325,16 +5312,8 @@ class MainWindow(QMainWindow):
                     router_id
                 )
             )
-            item.setText(str(router["name"]))
-            item.setData(
-                self.ROUTER_STATUS_ROLE,
-                self.router_status_state(
-                    reachability,
-                    checks_enabled=(
-                        self.reachability_checkbox.isChecked()
-                    ),
-                ),
-            )
+            state = self.router_status_state(reachability, checks_enabled=self.reachability_checkbox.isChecked())
+            self._describe_router_row(item, router, state)
             return
 
     def monitor_stopped(
@@ -5370,6 +5349,7 @@ class MainWindow(QMainWindow):
         if router is None:
             return
 
+        self.update_fleet_overview()
         for index in range(
             self.router_list.count()
         ):
@@ -5381,47 +5361,8 @@ class MainWindow(QMainWindow):
             if item_router_id != router_id:
                 continue
 
-            item.setText(str(router["name"]))
-            item.setData(
-                self.ROUTER_STATUS_ROLE,
-                self.router_status_state(is_online),
-            )
-
-            tooltip_parts = [
-                (
-                    "Статус: доступен"
-                    if is_online
-                    else "Статус: недоступен"
-                )
-            ]
-
-            if router.get("local_ip"):
-                tooltip_parts.append(
-                    f"Локальный IP: "
-                    f"{router['local_ip']}"
-                )
-
-            if router.get("keendns"):
-                tooltip_parts.append(
-                    f"KeenDNS: "
-                    f"{router['keendns']}"
-                )
-
-            checked_address = (
-                self.router_reachable_address.get(
-                    router_id
-                )
-            )
-
-            if checked_address:
-                tooltip_parts.append(
-                    f"Доступен через: "
-                    f"{checked_address}"
-                )
-
-            item.setToolTip(
-                "\\n".join(tooltip_parts)
-            )
+            self._describe_router_row(item, router, self.router_status_state(is_online,
+                                      checks_enabled=self.reachability_checkbox.isChecked()))
             return
 
     def _shutdown_thread_candidates(self) -> list[object]:

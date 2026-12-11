@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import DAY, WEB_OVERRIDES, daytime
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory
 
@@ -677,42 +678,74 @@ QDialogButtonBox {
 """
 
 
-def build_application_palette() -> QPalette:
+def build_application_palette(mode: str = "night") -> QPalette:
+    colors = {k: DAY.get(v, v) for k, v in COLORS.items()} if mode == "web" else COLORS
     palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor(COLORS["window"]))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(COLORS["text"]))
-    palette.setColor(QPalette.ColorRole.Base, QColor(COLORS["canvas"]))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(COLORS["surface"]))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(COLORS["surface_raised"]))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(COLORS["text"]))
-    palette.setColor(QPalette.ColorRole.Text, QColor(COLORS["text"]))
-    palette.setColor(QPalette.ColorRole.Button, QColor(COLORS["surface_raised"]))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor(COLORS["text_secondary"]))
-    palette.setColor(QPalette.ColorRole.BrightText, QColor(COLORS["danger"]))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor(COLORS["accent_strong"]))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    palette.setColor(QPalette.ColorRole.Link, QColor(COLORS["accent"]))
-    palette.setColor(QPalette.ColorRole.LinkVisited, QColor(COLORS["purple"]))
-    palette.setColor(QPalette.ColorRole.Mid, QColor(COLORS["border"]))
-    palette.setColor(QPalette.ColorRole.Midlight, QColor(COLORS["border_soft"]))
-    palette.setColor(QPalette.ColorRole.Dark, QColor(COLORS["canvas"]))
+    palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+    palette.setColor(QPalette.ColorRole.Base, QColor(colors["canvas"]))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(colors["surface"]))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(colors["surface_raised"]))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(colors["text"]))
+    palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+    palette.setColor(QPalette.ColorRole.Button, QColor(colors["surface_raised"]))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["text_secondary"]))
+    palette.setColor(QPalette.ColorRole.BrightText, QColor(colors["danger"]))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["accent_strong"]))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#143e54" if mode == "web" else "#ffffff"))
+    palette.setColor(QPalette.ColorRole.Link, QColor(colors["accent"]))
+    palette.setColor(QPalette.ColorRole.LinkVisited, QColor(colors["purple"]))
+    palette.setColor(QPalette.ColorRole.Mid, QColor(colors["border"]))
+    palette.setColor(QPalette.ColorRole.Midlight, QColor(colors["border_soft"]))
+    palette.setColor(QPalette.ColorRole.Dark, QColor(colors["canvas"]))
     palette.setColor(QPalette.ColorRole.Shadow, QColor("#050914"))
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(COLORS["disabled"]))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(colors["disabled"]))
 
     disabled = QPalette.ColorGroup.Disabled
-    palette.setColor(disabled, QPalette.ColorRole.WindowText, QColor(COLORS["disabled"]))
-    palette.setColor(disabled, QPalette.ColorRole.Text, QColor(COLORS["disabled"]))
-    palette.setColor(disabled, QPalette.ColorRole.ButtonText, QColor(COLORS["disabled"]))
-    palette.setColor(disabled, QPalette.ColorRole.Highlight, QColor(COLORS["border"]))
-    palette.setColor(disabled, QPalette.ColorRole.HighlightedText, QColor(COLORS["text_muted"]))
+    palette.setColor(disabled, QPalette.ColorRole.WindowText, QColor(colors["disabled"]))
+    palette.setColor(disabled, QPalette.ColorRole.Text, QColor(colors["disabled"]))
+    palette.setColor(disabled, QPalette.ColorRole.ButtonText, QColor(colors["disabled"]))
+    palette.setColor(disabled, QPalette.ColorRole.Highlight, QColor(colors["border"]))
+    palette.setColor(disabled, QPalette.ColorRole.HighlightedText, QColor(colors["text_muted"]))
     return palette
 
 
-def apply_application_theme(app: QApplication) -> None:
+def apply_application_theme(app: QApplication, mode: str = "night") -> None:
     """Apply the stable project theme independently of the Windows theme."""
-    fusion = QStyleFactory.create("Fusion")
+    app.setProperty("kmAppearance", mode)
+    fusion = QStyleFactory.create("Fusion") if app.style().objectName().lower() != "fusion" else None
     if fusion is not None:
         app.setStyle(fusion)
     app.setFont(QFont("Segoe UI", 10))
-    app.setPalette(build_application_palette())
-    app.setStyleSheet(APPLICATION_STYLESHEET)
+    app.setPalette(build_application_palette(mode))
+    source = APPLICATION_STYLESHEET + WORKSPACE_STYLE
+    app.setStyleSheet(daytime(source) + WEB_OVERRIDES if mode == "web" else source)
+    for widget in app.allWidgets():
+        original = widget.property("kmBaseStyle")
+        if isinstance(original, str):
+            widget.setStyleSheet(daytime(original) if mode == "web" else original)
+
+
+WORKSPACE_STYLE = """
+QFrame#workspaceTopbar { background: #151e2d; border-bottom: 1px solid #283548; }
+QLabel#workspaceBrand { color: #f8fafc; font-size: 19px; font-weight: 700; }
+QLabel#workspaceSection { color: #94a3b8; font-size: 13px; }
+QLabel#workspaceKicker { color: #60a5fa; font-size: 11px; font-weight: 700; }
+QLabel#fleetHeading { color: #f8fafc; font-size: 23px; font-weight: 600; }
+QLabel#fleetHint { color: #94a3b8; font-size: 13px; }
+QFrame#fleetCard { background: #151e2d; border: 1px solid #283548; border-radius: 7px; }
+QLabel#fleetCardTitle { color: #94a3b8; font-size: 11px; font-weight: 700; }
+QLabel#fleetCardNumber { color: #f8fafc; font-size: 26px; font-weight: 600; }
+QLabel#fleetCardText { color: #cbd5e1; font-size: 13px; }
+QWidget#fleetSidebar { background: #131d2b; }
+QListWidget#fleetList { background: transparent; border: none; }
+QListWidget#fleetList::item { padding: 3px 2px; border-bottom: 1px solid #283548; }
+QListWidget#fleetList::item:selected { background: #25364e; border-left: 3px solid #60a5fa; }
+"""
+WORKSPACE_STYLE += """
+QFrame#navRail { background: #151e2d; border-right: 1px solid #283548; }
+QToolButton#navItem { padding: 0; border: none; border-radius: 4px; background: transparent; }
+QToolButton#navItem:checked { background: #25364e; border-left: 3px solid #60a5fa; }
+QToolButton#navItem:focus { border: 1px solid #60a5fa; }
+QToolButton#navItem:hover { background: #1b2a3f; }
+"""

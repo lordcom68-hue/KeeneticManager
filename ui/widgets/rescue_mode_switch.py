@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QFrame,
@@ -104,7 +105,7 @@ class RescueModeSwitch(QFrame):
         root.addLayout(heading)
         root.addLayout(actions)
 
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QFrame#rescueModeSwitch {
                 background: rgba(15, 23, 42, 38);

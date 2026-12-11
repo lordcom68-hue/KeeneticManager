@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from typing import Any
 
 from PySide6.QtCore import (
@@ -61,7 +62,7 @@ class PortCard(QFrame):
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Minimum,
         )
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QFrame#routerPortCard {
                 background: #151e2d;

@@ -77,7 +77,7 @@ class FakeMonitor:
 class FakeStatusWorker:
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs
-        self.status_changed = FakeSignal()
+        self.observation = FakeSignal()
         self.routers: list[dict] = []
         self.start_calls = 0
         self.refresh_calls = 0
@@ -167,7 +167,7 @@ class RouterConnectionControllerTests(unittest.TestCase):
             connected_address_label=Recorder(),
             statusBar=lambda: status,
             get_selected_router_id=lambda: 1,
-            router_reachability_changed=lambda *_args: None,
+            router_observation=lambda *_args: None,
             clear_router_state=lambda: calls["clear"].append(True),
             set_router_monitor_ui_state=(
                 lambda state: calls["ui_state"].append(state)

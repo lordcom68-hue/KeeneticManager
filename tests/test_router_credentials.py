@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from core.credential_store import (
     CredentialMigrationError,
@@ -93,6 +94,11 @@ class MemoryCredentialStore(RouterCredentialStore):
             raise CredentialStoreError("missing")
 
         del self.memory_backend.values[key]
+
+
+class CommitFailureConnection(sqlite3.Connection):
+    def commit(self) -> None:
+        raise sqlite3.OperationalError("test: commit failed")
 
 
 class RouterCredentialDatabaseTests(unittest.TestCase):
@@ -239,6 +245,57 @@ class RouterCredentialDatabaseTests(unittest.TestCase):
         assert cleared is not None
         self.assertFalse(cleared["password_configured"])
         self.assertNotIn("password", cleared)
+
+    @contextmanager
+    def fail_database_commit(self, database: Database):
+        def connect():
+            connection = sqlite3.connect(
+                self.database_path, factory=CommitFailureConnection
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            return connection
+
+        with patch.object(database, "connect", side_effect=connect):
+            yield
+
+    def test_edit_commit_failure_restores_old_secret_and_profile(self) -> None:
+        database = self.create_database()
+        router_id = self.add_router(database)
+        before = database.get_router(router_id, include_password=True)
+        for password, clear_password in (("new-secret", False), (None, True), ("", False)):
+            with self.subTest(password=password, clear_password=clear_password):
+                with self.fail_database_commit(database), self.assertRaisesRegex(
+                    sqlite3.OperationalError, "commit failed"
+                ):
+                    database.update_router(
+                        router_id, "New name", "192.0.2.50", "",
+                        "local", "admin", password, clear_password=clear_password,
+                    )
+                self.assertEqual(database.get_router(router_id, include_password=True), before)
+
+    def test_new_secret_commit_failure_cleans_up_unused_reference(self) -> None:
+        database = self.create_database()
+        router_id = self.add_router(database, password=None)
+        with self.fail_database_commit(database), self.assertRaisesRegex(
+            sqlite3.OperationalError, "commit failed"
+        ):
+            database.update_router(
+                router_id, "New name", "192.0.2.50", "",
+                "local", "admin", "new-secret",
+            )
+        self.assertFalse(self.store.memory_backend.values)
+        self.assertFalse(database.get_router(router_id)["password_configured"])
+
+    def test_delete_commit_failure_restores_old_secret_and_profile(self) -> None:
+        database = self.create_database()
+        router_id = self.add_router(database)
+        before = database.get_router(router_id, include_password=True)
+        with self.fail_database_commit(database), self.assertRaisesRegex(
+            sqlite3.OperationalError, "commit failed"
+        ):
+            database.delete_router(router_id)
+        self.assertEqual(database.get_router(router_id, include_password=True), before)
 
     def test_delete_router_removes_secret(self) -> None:
         database = self.create_database()

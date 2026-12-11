@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 import math
 from collections.abc import Sequence
 
@@ -383,11 +384,11 @@ class ConnectionCard(QFrame):
         speed_row = QHBoxLayout()
         speed_row.setSpacing(20)
         self.rx_label = QLabel()
-        self.rx_label.setStyleSheet(
+        set_adaptive_style(self.rx_label,
             "color: #60a5fa; font-weight: 600;"
         )
         self.tx_label = QLabel()
-        self.tx_label.setStyleSheet(
+        set_adaptive_style(self.tx_label,
             "color: #34d399; font-weight: 600;"
         )
         speed_row.addWidget(self.rx_label)
