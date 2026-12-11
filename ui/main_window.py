@@ -1,35 +1,16 @@
-from ui.web_style import set_adaptive_style, web_mode
-
-from core.network_values import wifi_interfaces
-from ui.theme import apply_application_theme
-from ui.widgets.workspace import DashboardGrid, FleetOverview, Workspace
-import math
 import os
-import sqlite3
-from collections import deque
 from pathlib import Path
-from time import monotonic
-from typing import TypedDict
 
 from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QLayout,
     QLabel,
-    QLineEdit,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QScrollArea,
-    QSizePolicy,
     QSplitter,
     QStackedLayout,
     QTabWidget,
@@ -41,34 +22,41 @@ from core.app_profile import (
     SETTINGS_APPLICATION,
     SETTINGS_ORGANIZATION,
 )
-from core.credential_store import CredentialStoreError
-from core.debug_log import write_priority_debug
-from core.database import Database
 from core.app_version import APP_NAME, APP_VERSION
-from core.services.diagnostics_service import DiagnosticsService
-from core.services.firmware_catalog_service import FirmwareCatalogService
-from core.services.runtime_paths import (
-    DIAGNOSTICS_EXPORT_DIR,
-    LOGS_DIR,
+from core.database import Database
+from core.network_values import wifi_interfaces
+from ui.controllers.internet_actions_controller import (
+    InternetActionsController,
 )
-from core.services.rescue_mode_service import (
-    MIXED_MODE,
-    RESCUED_MODE,
-    RESCUER_MODE,
-    RescueModeService,
+from ui.controllers.monitoring_dashboard_presenter import (
+    MonitoringDashboardPresenter,
+    TrafficHistory,
+    _format_connection_method,
+    compatibility_feature_state,
+    normalized_traffic_speed,
+    percentage_value,
+    show_router_information,
 )
-from core.services.traffic_service import TrafficService
-from core.services.router_endpoint import parse_endpoint
-from ui.dialogs.add_router_dialog import AddRouterDialog
+from ui.controllers.router_connection_controller import (
+    RouterConnectionController,
+)
+from ui.controllers.router_diagnostics_controller import RouterDiagnosticsController
+from ui.controllers.router_interface_actions_controller import RouterInterfaceActionsController
+from ui.controllers.router_rescue_mode_controller import (
+    RouterRescueModeController,
+    rescue_mode_action_completed,
+)
+from ui.controllers.router_roster_controller import RouterRosterController
+from ui.controllers.router_self_check_controller import (
+    RouterSelfCheckController,
+)
+from ui.controllers.router_wifi_actions_controller import RouterWifiActionsController
+from ui.controllers.settings_tab_controller import SettingsTabController
 from ui.dialogs.firmware_inspection_dialog import (
-    FirmwareComparisonDialog,
     FirmwareComparisonWorker,
-    FirmwareInspectionDialog,
     FirmwareInspectionWorker,
-    FirmwareRouterCheckDialog,
     FirmwareRouterCheckWorker,
 )
-from ui.dialogs.firmware_catalog_dialog import FirmwareCatalogDialog
 from ui.dialogs.smb_file_manager import SmbFileManagerDialog
 from ui.dialogs.wired_ipoe_dialog import (
     CableInternetCreationDialog,
@@ -76,41 +64,22 @@ from ui.dialogs.wired_ipoe_dialog import (
 from ui.dialogs.wireless_isp_dialog import (
     WirelessIspCreationDialog,
 )
-from ui.dialogs.wifi_network_dialog import (
-    WiFiNetworkDialog,
-)
-from ui.controllers.internet_actions_controller import (
-    InternetActionsController,
-)
-from ui.widgets.connection_card import ConnectionCard
+from ui.theme import apply_application_theme
+from ui.web_style import set_adaptive_style, web_mode
 from ui.widgets.clients_tab import ClientsTab
-from ui.widgets.journal_tab import JournalTab
-from ui.widgets.wifi_network_card import WifiNetworkCard
-from ui.widgets.wifi_settings_tab import WiFiSettingsTab
-from ui.widgets.port_card import PortCard
-from ui.widgets.port_overview import PortOverview
+from ui.widgets.connection_card import ConnectionCard
 from ui.widgets.internet_tab import InternetTab
+from ui.widgets.journal_tab import JournalTab
+from ui.widgets.monitoring_dashboard import MonitoringDashboard, create_dashboard_card
+from ui.widgets.port_card import PortCard
+from ui.widgets.router_header import RouterHeader
 from ui.widgets.router_list import (
     ROUTER_STATUS_ROLE as ROUTER_LIST_STATUS_ROLE,
-    ROUTER_DETAIL_ROLE,
-    RouterListWidget,
 )
-from ui.widgets.router_action_panel import (
-    RouterMonitorActionPanel,
-)
-from ui.widgets.router_address_links import RouterAddressLinks
-from ui.widgets.system_metric_chip import SystemMetricChip
-from ui.widgets.rescue_mode_switch import RescueModeSwitch
-from ui.widgets.refresh_button import AddToolButton, RefreshToolButton
-from ui.message_boxes import ask_yes_no
-from ui.controllers.router_self_check_controller import (
-    RouterSelfCheckController,
-)
-from ui.controllers.router_connection_controller import (
-    RouterConnectionController,
-)
-from ui.controllers.settings_tab_controller import SettingsTabController
-
+from ui.widgets.router_roster_sidebar import RouterRosterSidebar
+from ui.widgets.router_window_style import ROUTER_WINDOW_STYLE
+from ui.widgets.wifi_settings_tab import WiFiSettingsTab
+from ui.widgets.workspace import FleetOverview, Workspace
 
 MONITOR_INTERVALS = {
     "1 секунда": 1_000,
@@ -120,13 +89,6 @@ MONITOR_INTERVALS = {
     "30 секунд": 30_000,
     "60 секунд": 60_000,
 }
-
-
-class TrafficHistory(TypedDict):
-    rx: deque[float]
-    tx: deque[float]
-    time: deque[float]
-    last_sample_time: float | None
 
 
 def coerce_bool_setting(
@@ -207,23 +169,6 @@ def create_application_settings() -> QSettings:
     )
 
 
-
-def _priority_trace(
-    router_id: int | None,
-    message: str,
-) -> None:
-    router_suffix = (
-        str(router_id)
-        if router_id is not None
-        else "unknown"
-    )
-    write_priority_debug(
-        LOGS_DIR / f"priority_debug_router_{router_suffix}.log",
-        f"router_id={router_suffix} | {message}",
-    )
-
-
-
 class MainWindow(QMainWindow):
     ROUTER_ID_ROLE = Qt.ItemDataRole.UserRole
     ROUTER_STATUS_ROLE = ROUTER_LIST_STATUS_ROLE
@@ -236,6 +181,8 @@ class MainWindow(QMainWindow):
         "Журнал",
     )
 
+    # Application shell, stable tab pages and navigation
+
     def __init__(self) -> None:
         super().__init__()
 
@@ -245,27 +192,18 @@ class MainWindow(QMainWindow):
             self.monitor_interval_ms,
             self.auto_refresh_enabled,
             self.reachability_checks_enabled,
-        ) = load_monitor_preferences(
-            self.settings
-        )
-        self.monitor_intervals = dict(
-            MONITOR_INTERVALS
-        )
+        ) = load_monitor_preferences(self.settings)
+        self.monitor_intervals = dict(MONITOR_INTERVALS)
         self.routers: list[dict] = []
         self.router_profiles_by_id: dict[int, dict] = {}
         self.router_items_by_id: dict[int, QListWidgetItem] = {}
-        self._fleet_refresh_timer = QTimer(self)
-        self._fleet_refresh_timer.setSingleShot(True)
-        self._fleet_refresh_timer.timeout.connect(self.update_fleet_overview)
 
         self._shutdown_in_progress = False
         self._shutdown_ready = False
         self._shutdown_threads: list[object] = []
         self._shutdown_poll_timer = QTimer(self)
         self._shutdown_poll_timer.setInterval(100)
-        self._shutdown_poll_timer.timeout.connect(
-            self._poll_shutdown_threads
-        )
+        self._shutdown_poll_timer.timeout.connect(self._poll_shutdown_threads)
 
         # Состояние, уже сохранённое в SQLite. Оно позволяет
         # не выполнять UPDATE и повторный SELECT каждые две
@@ -300,12 +238,8 @@ class MainWindow(QMainWindow):
         self.developer_mode_by_router: dict[int, bool] = {}
         self.router_self_check_controller = RouterSelfCheckController(self)
         self.firmware_inspection_worker: (
-            FirmwareInspectionWorker
-            | FirmwareComparisonWorker
-            | FirmwareRouterCheckWorker
-            | None
+            FirmwareInspectionWorker | FirmwareComparisonWorker | FirmwareRouterCheckWorker | None
         ) = None
-        self.firmware_catalog_service = FirmwareCatalogService()
 
         # Открытые SMB-окна храним по ID роутера, чтобы окно
         # не уничтожалось сборщиком мусора.
@@ -328,14 +262,16 @@ class MainWindow(QMainWindow):
 
         self.router_connection_controller = RouterConnectionController(self)
         self.settings_tab_controller = SettingsTabController(self)
+        self.roster_controller = RouterRosterController(self)
+        self.dashboard_presenter = MonitoringDashboardPresenter(self)
+        self.diagnostics_controller = RouterDiagnosticsController(self)
+        self.wifi_actions_controller = RouterWifiActionsController(self)
+        self.interface_actions_controller = RouterInterfaceActionsController(self)
+        self.rescue_mode_controller = RouterRescueModeController(self)
         # Совместимые aliases для вкладок и существующих обработчиков.
         self.router_monitors = self.router_connection_controller.monitors
-        self.stopping_router_monitors = (
-            self.router_connection_controller.stopping_monitors
-        )
-        self.router_status_worker = (
-            self.router_connection_controller.status_worker
-        )
+        self.stopping_router_monitors = self.router_connection_controller.stopping_monitors
+        self.router_status_worker = self.router_connection_controller.status_worker
         freshness_changed = getattr(self.router_status_worker, "freshness_changed", None)
         if freshness_changed is not None:
             freshness_changed.connect(self.router_freshness_changed)
@@ -355,9 +291,7 @@ class MainWindow(QMainWindow):
         # Каждый подключённый роутер обновляется
         # собственным RouterMonitor.
 
-        self.setWindowTitle(
-            f"{APP_NAME} {APP_VERSION}"
-        )
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1400, 850)
         self.setMinimumSize(900, 600)
 
@@ -371,567 +305,121 @@ class MainWindow(QMainWindow):
         # поля и разделы остаются пустыми.
         current_router_id = self.get_selected_router_id()
 
-        if (
-            current_router_id is None
-            or current_router_id
-            not in self.connection_results
-        ):
+        if current_router_id is None or current_router_id not in self.connection_results:
             self.clear_router_state()
 
-        # При запуске программы ни один роутер
-        # автоматически не подключается.
-
     def create_interface(self) -> None:
-        splitter = QSplitter(
-            Qt.Orientation.Horizontal
-        )
+        splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Левая панель
-        left_panel = QWidget()
-        left_panel.setObjectName("fleetSidebar")
-        left_layout = QVBoxLayout(left_panel)
-        self.left_panel_layout = left_layout
+        self._create_router_sidebar()
+        header_card = self._create_router_header()
+        dashboard_scroll = self._create_monitoring_dashboard()
 
-        left_header = QWidget(left_panel)
-        left_header_layout = QHBoxLayout(left_header)
-        left_header_layout.setContentsMargins(0, 0, 0, 0)
-        left_header_layout.setSpacing(6)
-
-        left_title = QLabel("Роутеры", left_header)
-        set_adaptive_style(left_title,
-            "font-size: 20px; font-weight: bold;"
-        )
-
-        self.refresh_button = RefreshToolButton(
-            left_header,
-            glyph_size=20,
-        )
-        self.refresh_button.setObjectName(
-            "routerHeaderAction"
-        )
-        self.refresh_button.setFixedSize(34, 34)
-        self.refresh_button.setToolTip(
-            "Обновить все подключённые роутеры"
-        )
-        self.refresh_button.setAccessibleName(
-            "Обновить все подключённые роутеры"
-        )
-
-        self.add_button = AddToolButton(
-            left_header,
-            glyph_size=18,
-        )
-        self.add_button.setObjectName(
-            "routerHeaderAction"
-        )
-        self.add_button.setFixedSize(34, 34)
-        self.add_button.setToolTip("Добавить роутер")
-        self.add_button.setAccessibleName("Добавить роутер")
-
-        left_header_layout.addWidget(left_title)
-        left_header_layout.addStretch()
-        left_header_layout.addWidget(self.refresh_button)
-        left_header_layout.addWidget(self.add_button)
-
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText(
-            "Поиск по названию, IP или KeenDNS..."
-        )
-
-        self.monitor_controls = QWidget()
-        monitor_layout = QGridLayout(self.monitor_controls)
-        monitor_layout.setContentsMargins(0, 0, 0, 0)
-        monitor_layout.setHorizontalSpacing(8)
-        monitor_layout.setVerticalSpacing(4)
-
-        self.auto_refresh_checkbox = QCheckBox(
-            "Автообновление данных"
-        )
-        self.auto_refresh_checkbox.setChecked(
-            self.auto_refresh_enabled
-        )
-        self.auto_refresh_checkbox.setToolTip(
-            "Обновляет данные только у "
-            "подключённых роутеров. Проверка доступности "
-            "настраивается отдельно."
-        )
-
-        self.refresh_interval_combo = QComboBox()
-        self.refresh_interval_combo.addItems(
-            self.monitor_intervals.keys()
-        )
-        interval_name = next(
-            (
-                name
-                for name, value
-                in self.monitor_intervals.items()
-                if value == self.monitor_interval_ms
-            ),
-            "2 секунды",
-        )
-        self.refresh_interval_combo.setCurrentText(
-            interval_name
-        )
-        self.refresh_interval_combo.setToolTip(
-            "Минимальная пауза после завершения предыдущего "
-            "обновления. Запросы одного роутера не перекрываются."
-        )
-
-        self.reachability_checkbox = QCheckBox(
-            "Проверять доступность"
-        )
-        self.reachability_checkbox.setChecked(
-            self.reachability_checks_enabled
-        )
-        self.reachability_checkbox.setToolTip(
-            "Отдельно проверяет доступность всех сохранённых "
-            "роутеров и обновляет цветные индикаторы списка."
-        )
-
-        monitor_layout.addWidget(
-            self.auto_refresh_checkbox,
-            0,
-            0,
-        )
-        monitor_layout.addWidget(
-            self.refresh_interval_combo,
-            0,
-            1,
-        )
-        monitor_layout.addWidget(
-            self.reachability_checkbox,
-            1,
-            0,
-            1,
-            2,
-        )
-
-        self.router_list = RouterListWidget()
-        self.router_list.setObjectName("fleetList")
-        self.router_list.setAccessibleName("Сохранённые роутеры")
-        self.router_list.setMinimumWidth(235)
-
-        self.router_action_panel = RouterMonitorActionPanel(
-            left_panel
-        )
-        self.connect_button = (
-            self.router_action_panel.connect_button
-        )
-        self.disconnect_button = (
-            self.router_action_panel.disconnect_button
-        )
-
-        management_actions = QWidget(left_panel)
-        management_layout = QHBoxLayout(management_actions)
-        management_layout.setContentsMargins(0, 0, 0, 0)
-        management_layout.setSpacing(8)
-
-        self.edit_button = QPushButton(
-            "Изменить",
-            management_actions,
-        )
-        self.edit_button.setObjectName("routerEditButton")
-        self.delete_button = QPushButton(
-            "Удалить",
-            management_actions,
-        )
-        self.delete_button.setObjectName("routerDeleteButton")
-
-        management_layout.addWidget(self.edit_button, 1)
-        management_layout.addWidget(self.delete_button, 1)
-
-        self.refresh_button.setEnabled(False)
-        self.edit_button.setEnabled(False)
-        self.delete_button.setEnabled(False)
-
-        left_layout.addWidget(left_header)
-        left_layout.addWidget(self.search_input)
-        self.poll_options = QPushButton("Параметры мониторинга")
-        self.poll_options.setCheckable(True)
-        self.poll_options.setToolTip("Частота обновления и фоновая проверка доступности")
-        self.poll_options.toggled.connect(self.monitor_controls.setVisible)
-        self.monitor_controls.hide()
-        left_layout.addWidget(self.poll_options)
-        left_layout.addWidget(self.monitor_controls)
-        left_layout.addWidget(self.router_list, 1)
-        left_layout.addWidget(self.router_action_panel)
-        left_layout.addWidget(management_actions)
-
-        # Правая панель
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setSpacing(14)
+        self._create_workspace_tabs(dashboard_scroll)
+        right_layout.addWidget(header_card)
+        right_layout.addWidget(self.tabs)
 
-        header_card = QFrame()
-        header_card.setObjectName("headerCard")
-        header_card.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
+        splitter.addWidget(self.router_sidebar)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([330, 1170])
+        splitter.setStretchFactor(1, 1)
+        splitter.setChildrenCollapsible(False)
 
-        # Высота остаётся неизменной до и после подключения.
-        header_card.setFixedHeight(148)
+        self.workspace = Workspace(splitter, "web" if web_mode() else "night")
+        self.workspace.section_requested.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.workspace.set_section)
+        self.workspace.appearance_requested.connect(self.toggle_workspace_theme)
+        self.tabs.tabBar().hide()
+        self.journal_tab_button.hide()
+        self.setCentralWidget(self.workspace)
+        self.set_router_content_connected(False)
+        set_adaptive_style(self, ROUTER_WINDOW_STYLE)
+        self.statusBar().showMessage("Готово")
 
-        header_layout = QHBoxLayout(header_card)
-        header_layout.setContentsMargins(
-            14,
-            8,
-            14,
-            8,
+    def _create_router_sidebar(self) -> None:
+        sidebar = self.router_sidebar = RouterRosterSidebar(
+            monitor_intervals=self.monitor_intervals,
+            interval_ms=self.monitor_interval_ms,
+            auto_refresh_enabled=self.auto_refresh_enabled,
+            reachability_checks_enabled=self.reachability_checks_enabled,
         )
-        header_layout.setSpacing(12)
-        header_layout.setSizeConstraint(
-            QLayout.SizeConstraint.SetDefaultConstraint
-        )
+        self.router_list = sidebar.router_list
+        self.left_panel_layout = sidebar.left_panel_layout
+        self.refresh_button = sidebar.refresh_button
+        self.add_button = sidebar.add_button
+        self.edit_button = sidebar.edit_button
+        self.delete_button = sidebar.delete_button
+        self.connect_button = sidebar.connect_button
+        self.disconnect_button = sidebar.disconnect_button
+        self.search_input = sidebar.search_input
+        self.monitor_controls = sidebar.monitor_controls
+        self.auto_refresh_checkbox = sidebar.auto_refresh_checkbox
+        self.reachability_checkbox = sidebar.reachability_checkbox
+        self.refresh_interval_combo = sidebar.refresh_interval_combo
+        self.router_action_panel = sidebar.router_action_panel
+        self.poll_options = sidebar.poll_options
 
-        header_text = QWidget()
-        header_text.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
+    def _create_router_header(self) -> RouterHeader:
+        header = RouterHeader()
+        self.router_title = header.router_title
+        self.status_label = header.status_label
+        self.router_address_links = header.router_address_links
+        self.connected_address_label = header.connected_address_label
+        self.port_overview = header.port_overview
+        self.rescue_mode_switch = header.rescue_mode_switch
+        header.rescue_mode_switch.mode_requested.connect(self.change_rescue_mode)
+        return header
 
-        header_text_layout = QVBoxLayout(
-            header_text
-        )
-        header_text_layout.setContentsMargins(
-            0,
-            0,
-            0,
-            0,
-        )
-        header_text_layout.setSpacing(2)
-        header_text_layout.setSizeConstraint(
-            QLayout.SizeConstraint.SetMinimumSize
-        )
-
-        self.router_title = QLabel(
-            "Выберите роутер"
-        )
-        self.router_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.router_title.setObjectName("routerTitle")
-        # A long user-defined router name must not enlarge the header's
-        # minimum width and squeeze the rescue-mode controls out of reach.
-        # QLabel keeps the complete text; the layout may clip it and the
-        # tooltip below exposes the full value.
-        self.router_title.setMinimumWidth(0)
-        self.router_title.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Preferred,
-        )
-
-        self.status_label = QLabel(
-            "● Не подключён"
-        )
-        self.status_label.setObjectName("statusLabel")
-
-        self.router_address_links = RouterAddressLinks(
-            header_text
-        )
-
-        self.connected_address_label = QLabel(
-            "Фактический адрес: —\n"
-            "Подключение: —"
-        )
-        self.connected_address_label.setWordWrap(False)
-
-        # Постоянно резервируем место ровно под две строки.
-        # Благодаря этому способ подключения не обрезается,
-        # а высота панели не меняется после соединения.
-        address_metrics = (
-            self.connected_address_label.fontMetrics()
-        )
-        self.connected_address_label.setFixedHeight(
-            address_metrics.lineSpacing() * 2 + 4
-        )
-        self.connected_address_label.setAlignment(
-            Qt.AlignmentFlag.AlignLeft
-            | Qt.AlignmentFlag.AlignVCenter
-        )
-
-        header_text_layout.addWidget(
-            self.router_title
-        )
-        header_text_layout.addWidget(
-            self.status_label
-        )
-        header_text_layout.addWidget(
-            self.router_address_links
-        )
-        header_text_layout.addWidget(
-            self.connected_address_label
-        )
-
-        self.port_overview = PortOverview(
-            header_card
-        )
-
-        self.rescue_mode_switch = RescueModeSwitch(
-            header_card
-        )
-        self.rescue_mode_switch.mode_requested.connect(
-            self.change_rescue_mode
-        )
-
-        header_layout.addWidget(
-            header_text,
-            1,
-            Qt.AlignmentFlag.AlignVCenter,
-        )
-        header_layout.addWidget(
-            self.rescue_mode_switch,
-            0,
-            Qt.AlignmentFlag.AlignVCenter,
-        )
-        header_layout.addWidget(
-            self.port_overview,
-            0,
-            Qt.AlignmentFlag.AlignRight
-            | Qt.AlignmentFlag.AlignVCenter,
-        )
-
-        dashboard = DashboardGrid()
-        dashboard_layout = QGridLayout(dashboard)
-        dashboard_layout.setContentsMargins(0, 0, 0, 0)
-        dashboard_layout.setHorizontalSpacing(14)
-        dashboard_layout.setVerticalSpacing(14)
-
-        device_card, device_layout = (
-            self.create_dashboard_card(
-                "Устройство"
-            )
-        )
-        self.device_card = device_card
-        self.model_label = QLabel("—")
-        self.model_label.setObjectName("metricValue")
-        self.version_label = QLabel(
-            "KeeneticOS: —"
-        )
-        self.uptime_label = QLabel(
-            "Время работы: —"
-        )
-
-        device_content = QWidget()
-        device_content_layout = QHBoxLayout(
-            device_content
-        )
-        device_content_layout.setContentsMargins(
-            0,
-            0,
-            0,
-            0,
-        )
-        device_content_layout.setSpacing(18)
-
-        device_information = QWidget()
-        device_information_layout = QVBoxLayout(
-            device_information
-        )
-        device_information_layout.setContentsMargins(
-            0,
-            0,
-            0,
-            0,
-        )
-        device_information_layout.setSpacing(7)
-        device_information_layout.addWidget(
-            self.model_label
-        )
-        device_information_layout.addWidget(
-            self.version_label
-        )
-        device_information_layout.addWidget(
-            self.uptime_label
-        )
-
-        self.cpu_metric = SystemMetricChip(
-            "CPU",
-            "cpu",
-            device_content,
-        )
-        self.ram_metric = SystemMetricChip(
-            "Память",
-            "memory",
-            device_content,
-        )
-
-        # Совместимые ссылки сохраняют прежний контракт
-        # обновления динамических показателей.
-        self.cpu_label = self.cpu_metric.value_label
-        self.cpu_progress = self.cpu_metric.progress
-        self.ram_label = self.ram_metric.value_label
-        self.ram_progress = self.ram_metric.progress
-
-        system_metrics = QWidget()
-        system_metrics_layout = QHBoxLayout(
-            system_metrics
-        )
-        system_metrics_layout.setContentsMargins(
-            0,
-            0,
-            0,
-            0,
-        )
-        system_metrics_layout.setSpacing(10)
-        system_metrics_layout.addWidget(
-            self.cpu_metric
-        )
-        system_metrics_layout.addWidget(
-            self.ram_metric
-        )
-
-        device_content_layout.addWidget(
-            device_information,
-            1,
-            Qt.AlignmentFlag.AlignVCenter,
-        )
-        device_content_layout.addWidget(
-            system_metrics,
-            0,
-            Qt.AlignmentFlag.AlignRight
-            | Qt.AlignmentFlag.AlignVCenter,
-        )
-
-        device_layout.addWidget(device_content)
-
-        internet_card, internet_layout = (
-            self.create_dashboard_card(
-                "Активные подключения к Интернету"
-            )
-        )
-
-        self.internet_connections_container = QWidget()
-        self.internet_connections_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-
-        self.internet_connections_layout = QVBoxLayout(
-            self.internet_connections_container
-        )
-        self.internet_connections_layout.setContentsMargins(
-            4,
-            4,
-            4,
-            4,
-        )
-        self.internet_connections_layout.setSpacing(12)
-        self.internet_connection_cards: dict[
-            str,
-            ConnectionCard,
-        ] = {}
+    def _create_monitoring_dashboard(self) -> MonitoringDashboard:
+        dashboard = MonitoringDashboard()
+        self.device_card = dashboard.device_card
+        self.model_label = dashboard.model_label
+        self.version_label = dashboard.version_label
+        self.uptime_label = dashboard.uptime_label
+        self.cpu_metric = dashboard.cpu_metric
+        self.cpu_label = dashboard.cpu_label
+        self.cpu_progress = dashboard.cpu_progress
+        self.ram_metric = dashboard.ram_metric
+        self.ram_label = dashboard.ram_label
+        self.ram_progress = dashboard.ram_progress
+        self.internet_connections_container = dashboard.internet_connections_container
+        self.internet_connections_layout = dashboard.internet_connections_layout
+        self.wifi_networks_container = dashboard.wifi_networks_container
+        self.wifi_networks_layout = dashboard.wifi_networks_layout
+        self.ports_container = dashboard.ports_container
+        self.ports_layout = dashboard.ports_layout
+        self.internet_connection_cards: dict[str, ConnectionCard] = {}
         self.internet_connection_empty_label: QLabel | None = None
-
-        internet_layout.addWidget(
-            self.internet_connections_container
-        )
-
-        wifi_card, wifi_layout = (
-            self.create_dashboard_card(
-                "Мои сети и Wi-Fi"
-            )
-        )
-
-        self.wifi_networks_container = QWidget()
-        self.wifi_networks_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-        self.wifi_networks_layout = QVBoxLayout(
-            self.wifi_networks_container
-        )
-        self.wifi_networks_layout.setContentsMargins(
-            4,
-            4,
-            4,
-            4,
-        )
-        self.wifi_networks_layout.setSpacing(12)
-        wifi_layout.addWidget(
-            self.wifi_networks_container
-        )
-
-        ports_card, ports_layout = (
-            self.create_dashboard_card(
-                "Порты"
-            )
-        )
-
-        self.ports_container = QWidget()
-        self.ports_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-        self.ports_layout = QVBoxLayout(
-            self.ports_container
-        )
-        self.ports_layout.setContentsMargins(
-            4,
-            4,
-            4,
-            4,
-        )
-        self.ports_layout.setSpacing(8)
         self.port_cards: dict[str, PortCard] = {}
+        return dashboard
 
-        ports_layout.addWidget(
-            self.ports_container
-        )
-
-        dashboard.configure_cards(device_card, internet_card, wifi_card, ports_card)
-
-        dashboard_scroll = QScrollArea()
-        dashboard_scroll.setWidgetResizable(True)
-        # Полоса прокрутки всегда зарезервирована.
-        # Иначе после появления карточек портов вся область
-        # мониторинга сдвигается на ширину scrollbar.
-        dashboard_scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOn
-        )
-        dashboard_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        dashboard_scroll.setWidget(dashboard)
-
-        dashboard.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-
+    def _create_workspace_tabs(self, dashboard_scroll: QWidget) -> None:
         self.tabs = QTabWidget()
 
         self.internet_tab = InternetTab()
-        self.internet_tab.priorities_changed.connect(
-            self.internet_priorities_changed
-        )
+        self.internet_tab.priorities_changed.connect(self.internet_priorities_changed)
         self.internet_tab.interface_state_change_requested.connect(
             self.change_connection_interface_state
         )
-        self.internet_tab.interface_reconnect_requested.connect(
-            self.reconnect_connection_interface
-        )
+        self.internet_tab.interface_reconnect_requested.connect(self.reconnect_connection_interface)
         self.internet_tab.interface_settings_change_requested.connect(
             self.change_connection_interface_settings
         )
-        self.internet_tab.connection_delete_requested.connect(
-            self.delete_internet_connection
-        )
+        self.internet_tab.connection_delete_requested.connect(self.delete_internet_connection)
         self.internet_tab.connection_protocol_change_requested.connect(
             self.change_cable_connection_protocol
         )
-        self.internet_tab.connection_creation_requested.connect(
-            self.open_connection_creation
-        )
+        self.internet_tab.connection_creation_requested.connect(self.open_connection_creation)
 
         self.clients_tab = ClientsTab()
-        self.clients_tab.refresh_requested.connect(
-            self.refresh_selected_router
-        )
+        self.clients_tab.refresh_requested.connect(self.refresh_selected_router)
         self.clients_tab.interface_state_change_requested.connect(
             self.change_network_interfaces_state
         )
-        self.clients_tab.wifi_access_change_requested.connect(
-            self.change_wifi_client_access
-        )
+        self.clients_tab.wifi_access_change_requested.connect(self.change_wifi_client_access)
         self.clients_tab.message_requested.connect(
             lambda message: self.statusBar().showMessage(
                 str(message),
@@ -939,22 +427,12 @@ class MainWindow(QMainWindow):
             )
         )
         self.wifi_tab = WiFiSettingsTab()
-        self.wifi_tab.create_requested.connect(
-            self.open_wifi_network_creation
-        )
-        self.wifi_tab.edit_requested.connect(
-            self.open_wifi_network_edit
-        )
-        self.wifi_tab.state_change_requested.connect(
-            self.change_network_interfaces_state
-        )
-        self.wifi_tab.delete_requested.connect(
-            self.delete_wifi_network
-        )
+        self.wifi_tab.create_requested.connect(self.open_wifi_network_creation)
+        self.wifi_tab.edit_requested.connect(self.open_wifi_network_edit)
+        self.wifi_tab.state_change_requested.connect(self.change_network_interfaces_state)
+        self.wifi_tab.delete_requested.connect(self.delete_wifi_network)
         self.journal_tab = JournalTab()
-        self.journal_tab.refresh_requested.connect(
-            self.refresh_system_log
-        )
+        self.journal_tab.refresh_requested.connect(self.refresh_system_log)
         self.journal_tab.message_requested.connect(
             lambda message: self.statusBar().showMessage(
                 str(message),
@@ -979,7 +457,8 @@ class MainWindow(QMainWindow):
             (
                 self.settings_tab
                 if title == "Настройки"
-                else self.fleet_overview if title == self.TAB_TITLES[0]
+                else self.fleet_overview
+                if title == self.TAB_TITLES[0]
                 else self.create_router_disconnected_page()
             )
             for title in self.tab_titles
@@ -995,7 +474,8 @@ class MainWindow(QMainWindow):
         for title, connected_page, disconnected_page in zip(
             self.tab_titles,
             self.connected_tab_widgets,
-            self.disconnected_tab_widgets, strict=False,
+            self.disconnected_tab_widgets,
+            strict=False,
         ):
             container = QWidget()
             stack = QStackedLayout(container)
@@ -1009,226 +489,23 @@ class MainWindow(QMainWindow):
             self.tabs.addTab(container, title)
 
         self.configure_journal_corner_tab()
-        self.tabs.currentChanged.connect(
-            self.current_tab_changed
-        )
+        self.tabs.currentChanged.connect(self.current_tab_changed)
 
         self.router_content_is_connected = False
 
-        right_layout.addWidget(header_card)
-        right_layout.addWidget(self.tabs)
-
-        splitter.addWidget(left_panel)
-        splitter.addWidget(right_panel)
-
-        splitter.setSizes([330, 1170])
-        splitter.setStretchFactor(1, 1)
-
-        splitter.setChildrenCollapsible(False)
-        self.workspace = Workspace(splitter, "web" if web_mode() else "night")
-        self.workspace.section_requested.connect(self.tabs.setCurrentIndex)
-        self.tabs.currentChanged.connect(self.workspace.set_section)
-        self.workspace.appearance_requested.connect(self.toggle_workspace_theme)
-        self.tabs.tabBar().hide()
-        self.journal_tab_button.hide()
-        self.setCentralWidget(self.workspace)
-        self.set_router_content_connected(False)
-
-        set_adaptive_style(self,
-            """
-            QToolButton#routerHeaderAction {
-                color: #cbd5e1;
-                background: transparent;
-                border: 1px solid palette(mid);
-                border-radius: 8px;
-                font-size: 19px;
-                font-weight: 600;
-            }
-
-            QToolButton#routerHeaderAction:hover:enabled {
-                color: #ffffff;
-                background: rgba(96, 165, 250, 31);
-                border-color: #60a5fa;
-            }
-
-            QToolButton#routerHeaderAction:disabled {
-                color: #64748b;
-                background: transparent;
-                border-color: rgba(100, 116, 139, 89);
-            }
-
-            QPushButton#routerEditButton,
-            QPushButton#routerDeleteButton {
-                background: transparent;
-                border: 1px solid palette(mid);
-                border-radius: 8px;
-                font-weight: 600;
-            }
-
-            QPushButton#routerEditButton:hover:enabled {
-                background: rgba(96, 165, 250, 26);
-                border-color: #60a5fa;
-            }
-
-            QPushButton#routerDeleteButton:hover:enabled {
-                color: #fecdd3;
-                background: rgba(251, 113, 133, 26);
-                border-color: #fb7185;
-            }
-
-            QLabel#routerTitle {
-                font-size: 26px;
-                font-weight: 700;
-            }
-
-            QLabel#statusLabel {
-                font-size: 16px;
-                font-weight: 600;
-            }
-
-            QLabel#cardTitle {
-                font-size: 13px;
-                font-weight: 600;
-            }
-
-            QLabel#metricValue {
-                font-size: 20px;
-                font-weight: 700;
-            }
-
-            QFrame#systemMetricChip {
-                background: rgba(30, 41, 59, 66);
-                border: 1px solid rgba(100, 116, 139, 89);
-                border-radius: 10px;
-            }
-
-            QLabel#systemMetricTitle {
-                color: #94a3b8;
-                font-size: 12px;
-                font-weight: 600;
-                border: none;
-                background: transparent;
-            }
-
-            QLabel#systemMetricValue {
-                color: palette(text);
-                font-size: 19px;
-                font-weight: 700;
-                border: none;
-                background: transparent;
-            }
-
-            QProgressBar#cpuMetricProgress,
-            QProgressBar#memoryMetricProgress {
-                min-height: 5px;
-                max-height: 5px;
-                border: none;
-                border-radius: 2px;
-                background: rgba(100, 116, 139, 64);
-            }
-
-            QProgressBar {
-                min-height: 18px;
-                text-align: center;
-            }
-
-            QPushButton {
-                min-height: 30px;
-            }
-
-            QLineEdit,
-            QComboBox {
-                min-height: 28px;
-            }
-
-            QFrame#internetConnectionCard {
-                border: 1px solid palette(mid);
-                border-radius: 10px;
-            }
-
-            QLabel#internetCardTitle {
-                font-size: 17px;
-                font-weight: 700;
-            }
-
-            QLabel#internetStatusOnline {
-                font-size: 14px;
-                font-weight: 600;
-            }
-
-            QLabel#emptyInternetState {
-                font-size: 16px;
-                font-weight: 600;
-                min-height: 52px;
-            }
-
-            QFrame#detailedConnectionCard {
-                border: 1px solid palette(mid);
-                border-radius: 12px;
-            }
-
-            QLabel#connectionRoleTitle {
-                font-size: 19px;
-                font-weight: 700;
-            }
-
-            QLabel#connectionInterfaceTitle {
-                font-size: 14px;
-            }
-
-            QLabel#connectionStatusOnline {
-                font-weight: 700;
-            }
-
-            QLabel#connectionStatusOffline {
-                font-weight: 700;
-            }
-
-            QLabel#connectionFieldName {
-                font-weight: 600;
-            }
-
-            QFrame#wifiNetworkCard,
-            QFrame#wifiSettingsNetworkCard {
-                border: 1px solid palette(mid);
-                border-radius: 10px;
-            }
-
-            QFrame#wifiClientCard {
-                border: 1px solid palette(mid);
-                border-radius: 8px;
-            }
-
-            QLabel#wifiGroupTitle {
-                font-size: 17px;
-                font-weight: 700;
-            }
-
-            QLabel#wifiSsidTitle {
-                font-size: 15px;
-            }
-
-            QLabel#wifiClientsTitle,
-            QLabel#wifiClientName {
-                font-size: 14px;
-                font-weight: 700;
-            }
-
-            QLabel#wifiFieldName {
-                font-weight: 600;
-            }
-
-            QLabel#settingsDisconnectedLabel,
-            QLabel#routerDisconnectedLabel {
-                font-size: 14px;
-                font-weight: 400;
-            }
-            """
-        )
-
-        # Цвета и оформление задаются глобальной темой
-        # приложения в main.py. Окно не фиксирует белый фон.
-        self.statusBar().showMessage("Готово")
+    def connect_signals(self) -> None:
+        self.connect_button.clicked.connect(self.connect_selected_router)
+        self.disconnect_button.clicked.connect(self.disconnect_selected_router)
+        self.refresh_button.clicked.connect(self.refresh_all_routers)
+        self.auto_refresh_checkbox.toggled.connect(self.toggle_auto_refresh)
+        self.reachability_checkbox.toggled.connect(self.toggle_reachability_checks)
+        self.refresh_interval_combo.currentTextChanged.connect(self.change_refresh_interval)
+        self.add_button.clicked.connect(self.open_add_router_dialog)
+        self.edit_button.clicked.connect(self.open_edit_router_dialog)
+        self.delete_button.clicked.connect(self.delete_selected_router)
+        self.router_list.currentItemChanged.connect(self.router_selected)
+        self.router_list.router_order_changed.connect(self.save_router_order)
+        self.search_input.textChanged.connect(self.filter_routers)
 
     def toggle_workspace_theme(self):
         mode = "night" if web_mode() else "web"
@@ -1236,19 +513,6 @@ class MainWindow(QMainWindow):
         self.settings.sync()
         apply_application_theme(QApplication.instance(), mode)
         self.workspace.update_mode(mode)
-
-    def update_fleet_overview(self):
-        if not hasattr(self, "fleet_overview"):
-            return
-        self._fleet_refresh_timer.stop()
-        rid = self.get_selected_router_id()
-        selected = self.router_profiles_by_id.get(rid)
-        fresh_states = {key: value for key, value in self.router_reachability.items()
-                        if key not in self.stale_router_reachability}
-        self.fleet_overview.update_state(self.routers, selected, fresh_states,
-                                        self.reachability_checkbox.isChecked(),
-                                        self.router_monitor_ui_state(rid),
-                                        bool(self.search_input.text().strip()))
 
     def create_router_disconnected_page(
         self,
@@ -1263,22 +527,14 @@ class MainWindow(QMainWindow):
         )
         layout.setSpacing(0)
 
-        label = QLabel(
-            "Роутер не подключён"
-        )
-        label.setObjectName(
-            "routerDisconnectedLabel"
-        )
-        label.setAlignment(
-            Qt.AlignmentFlag.AlignLeft
-            | Qt.AlignmentFlag.AlignTop
-        )
+        label = QLabel("Роутер не подключён")
+        label.setObjectName("routerDisconnectedLabel")
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
         layout.addWidget(
             label,
             0,
-            Qt.AlignmentFlag.AlignLeft
-            | Qt.AlignmentFlag.AlignTop,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
         )
         layout.addStretch()
 
@@ -1301,20 +557,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "update_settings_connection_state"):
             self.update_settings_connection_state(connected)
 
-        desired_widgets = (
-            self.connected_tab_widgets
-            if connected
-            else self.disconnected_tab_widgets
-        )
-        if (
-            getattr(self, "router_content_is_connected", None)
-            is connected
-            and all(
-                stack.currentWidget() is widget
-                for stack, widget in zip(
-                    self.tab_page_stacks,
-                    desired_widgets, strict=False,
-                )
+        desired_widgets = self.connected_tab_widgets if connected else self.disconnected_tab_widgets
+        if getattr(self, "router_content_is_connected", None) is connected and all(
+            stack.currentWidget() is widget
+            for stack, widget in zip(
+                self.tab_page_stacks,
+                desired_widgets,
+                strict=False,
             )
         ):
             return
@@ -1325,15 +574,14 @@ class MainWindow(QMainWindow):
         try:
             for stack, widget in zip(
                 self.tab_page_stacks,
-                desired_widgets, strict=False,
+                desired_widgets,
+                strict=False,
             ):
                 if stack.currentWidget() is not widget:
                     stack.setCurrentWidget(widget)
 
             if 0 <= current_index < self.tabs.count():
-                self.tabs.setCurrentIndex(
-                    current_index
-                )
+                self.tabs.setCurrentIndex(current_index)
         finally:
             del tabs_blocker
             self.tabs.setUpdatesEnabled(True)
@@ -1341,6 +589,370 @@ class MainWindow(QMainWindow):
         self.router_content_is_connected = connected
         self.tabs.updateGeometry()
         self.tabs.update()
+
+    def create_dashboard_card(self, title: str) -> tuple[QFrame, QVBoxLayout]:
+        return create_dashboard_card(title)
+
+    # Saved profiles, roster visibility and reachability
+
+    def load_routers(self) -> None:
+        return self.roster_controller.load_routers()
+
+    def display_routers(self, routers: list[dict], selected_router_id: int | None = None) -> None:
+        return self.roster_controller.display_routers(routers, selected_router_id)
+
+    def filter_routers(self, search_text: str) -> None:
+        return self.roster_controller.filter_routers(search_text)
+
+    def save_router_order(self, router_ids: list[int]) -> None:
+        return self.roster_controller.save_router_order(router_ids)
+
+    def get_selected_router_id(
+        self,
+    ) -> int | None:
+        current_item = self.router_list.currentItem()
+
+        if current_item is None:
+            return None
+
+        return current_item.data(self.ROUTER_ID_ROLE)
+
+    def select_router_by_id(self, router_id: int) -> None:
+        item = self.router_items_by_id.get(router_id)
+        if item is not None:
+            self.router_list.setCurrentItem(item)
+
+    def open_add_router_dialog(self) -> None:
+        return self.roster_controller.open_add_router_dialog()
+
+    def open_edit_router_dialog(self) -> None:
+        return self.roster_controller.open_edit_router_dialog()
+
+    def delete_selected_router(self) -> None:
+        return self.roster_controller.delete_selected_router()
+
+    def router_selected(
+        self,
+        current: QListWidgetItem | None,
+        previous: QListWidgetItem | None,
+        *,
+        persist_selection: bool = True,
+    ) -> None:
+        return self.roster_controller.router_selected(
+            current, previous, persist_selection=persist_selection
+        )
+
+    def saved_router_selection(self) -> int | None:
+        return self.roster_controller.saved_router_selection()
+
+    def set_router_monitor_ui_state(self, state: str) -> None:
+        return self.roster_controller.set_router_monitor_ui_state(state)
+
+    def _router_is_busy(
+        self,
+        router_id: int | None,
+    ) -> bool:
+        if router_id is None:
+            return False
+
+        normalized = int(router_id)
+        return normalized in self.router_monitors or normalized in self.stopping_router_monitors
+
+    def router_monitor_ui_state(
+        self,
+        router_id: int | None,
+    ) -> str:
+        if router_id is None:
+            return "none"
+        normalized = int(router_id)
+
+        if normalized in self.stopping_router_monitors:
+            return "disconnected"
+
+        if normalized not in self.router_monitors:
+            return "disconnected"
+
+        result = self.last_monitor_results.get(normalized)
+
+        if result is None:
+            return "connecting"
+
+        if bool(getattr(result, "success", False)):
+            return "connected"
+
+        if (
+            str(getattr(result, "connection_state", "") or "").strip().lower()
+            == "authentication_required"
+        ):
+            return "authentication_required"
+
+        if bool(
+            getattr(
+                result,
+                "transient_failure_suppressed",
+                False,
+            )
+        ):
+            connection_state = str(getattr(result, "connection_state", "") or "").strip().lower()
+            return "retrying" if connection_state == "retrying" else "unstable"
+
+        return "reconnecting"
+
+    def _update_router_management_actions(self) -> None:
+        return self.roster_controller._update_router_management_actions()
+
+    def _update_global_router_actions(self) -> None:
+        return self.roster_controller._update_global_router_actions()
+
+    def update_fleet_overview(self):
+        return self.roster_controller.update_fleet_overview()
+
+    @staticmethod
+    def router_status_state(
+        state: bool | None,
+        *,
+        checks_enabled: bool = True,
+    ) -> str:
+        if not checks_enabled:
+            return "unknown"
+        if state is True:
+            return "online"
+
+        if state is False:
+            return "offline"
+
+        return "checking" if checks_enabled else "unknown"
+
+    @Slot(int, int, bool, str)
+    def router_observation(self, rid, generation, online, address):
+        if self.router_status_worker.is_current(rid, generation):
+            self.router_connection_controller.reachability_changed(rid, online, address)
+
+    @Slot(int, int, bool)
+    def router_freshness_changed(self, rid: int, generation: int, stale: bool) -> None:
+        if not self.router_status_worker.is_current(rid, generation):
+            return
+        was_stale = rid in self.stale_router_reachability
+        if stale == was_stale:
+            return
+        if stale:
+            self.stale_router_reachability.add(rid)
+        else:
+            self.stale_router_reachability.discard(rid)
+        self.update_router_item_status(rid, self.router_reachability.get(rid))
+
+    def router_reachability_changed(
+        self,
+        router_id: int,
+        is_online: bool,
+        checked_address: str,
+    ) -> None:
+        self.router_connection_controller.reachability_changed(
+            router_id, is_online, checked_address
+        )
+        self.update_fleet_overview()
+
+    def set_router_item_disconnected(self, router_id: int) -> None:
+        return self.roster_controller.set_router_item_disconnected(router_id)
+
+    def update_router_item_status(self, router_id: int, is_online: bool | None) -> None:
+        return self.roster_controller.update_router_item_status(router_id, is_online)
+
+    def persist_router_monitor_status(self, *, router_id: int, is_online: bool) -> None:
+        return self.roster_controller.persist_router_monitor_status(
+            router_id=router_id, is_online=is_online
+        )
+
+    # Persistent sessions and worker slots
+
+    def router_is_fully_connected(
+        self,
+        router_id: int | None,
+    ) -> bool:
+        result = self.connection_results.get(router_id) if router_id is not None else None
+        return bool(
+            router_id is not None
+            and router_id in self.router_monitors
+            and result is not None
+            and getattr(result, "success", False)
+        )
+
+    def toggle_auto_refresh(
+        self,
+        enabled: bool,
+    ) -> None:
+        self.router_connection_controller.toggle_auto_refresh(enabled)
+
+    def toggle_reachability_checks(
+        self,
+        enabled: bool,
+    ) -> None:
+        self.stale_router_reachability.clear()
+        self.router_connection_controller.toggle_reachability_checks(enabled)
+
+    def change_refresh_interval(
+        self,
+        interval_name: str,
+    ) -> None:
+        self.router_connection_controller.change_refresh_interval(interval_name)
+
+    def refresh_all_routers(
+        self,
+        checked: bool = False,
+        *,
+        announce: bool = True,
+    ) -> None:
+        self.router_connection_controller.refresh_all(
+            checked,
+            announce=announce,
+        )
+
+    def refresh_selected_router(self) -> None:
+        self.router_connection_controller.refresh_selected()
+
+    def connect_selected_router(self) -> None:
+        self.router_connection_controller.connect_selected()
+
+    def connection_completed(
+        self,
+        router_id: int,
+        result,
+    ) -> None:
+        self.router_connection_controller.connection_completed(
+            router_id,
+            result,
+        )
+
+    def disconnect_selected_router(self) -> None:
+        self.router_connection_controller.disconnect_selected()
+
+    def monitor_stopped(
+        self,
+        router_id: int,
+    ) -> None:
+        self.router_connection_controller.monitor_stopped(router_id)
+
+    def router_monitor_finished(
+        self,
+        router_id: int,
+        monitor: object,
+    ) -> None:
+        self.router_connection_controller.monitor_finished(
+            router_id,
+            monitor,
+        )
+
+    # Dashboard projection, card helpers and USB entry point
+
+    def show_router_information(self, router: dict, *, preserve_live_content: bool = False) -> None:
+        return show_router_information(self, router, preserve_live_content=preserve_live_content)
+
+    def clear_router_state(self) -> None:
+        return self.dashboard_presenter.clear_router_state()
+
+    def clear_live_information(self) -> None:
+        return self.dashboard_presenter.clear_live_information()
+
+    def clear_router_information(self) -> None:
+        return self.dashboard_presenter.clear_router_information()
+
+    def show_connection_result(self, result) -> None:
+        return self.dashboard_presenter.show_connection_result(result)
+
+    def show_ports(self, ports: list[dict] | None) -> None:
+        return self.dashboard_presenter.show_ports(ports)
+
+    def show_wifi_networks(self, networks: list[dict] | None) -> None:
+        return self.dashboard_presenter.show_wifi_networks(networks)
+
+    def show_internet_connections(self, connections: list[dict] | None) -> None:
+        return self.dashboard_presenter.show_internet_connections(connections)
+
+    def clear_port_cards(self) -> None:
+        return self.dashboard_presenter.clear_port_cards()
+
+    def clear_wifi_network_cards(self) -> None:
+        return self.dashboard_presenter.clear_wifi_network_cards()
+
+    def clear_internet_connection_cards(self) -> None:
+        return self.dashboard_presenter.clear_internet_connection_cards()
+
+    def show_empty_internet_state(self, message: str) -> None:
+        return self.dashboard_presenter.show_empty_internet_state(message)
+
+    @staticmethod
+    def percentage_value(value: str | None) -> int:
+        return percentage_value(value)
+
+    @staticmethod
+    def normalized_traffic_speed(value: object) -> float:
+        return normalized_traffic_speed(value)
+
+    def connection_history(self, router_id: int, interface_id: str) -> TrafficHistory:
+        return self.dashboard_presenter.connection_history(router_id, interface_id)
+
+    def clear_router_traffic_history(self, router_id: int) -> None:
+        return self.dashboard_presenter.clear_router_traffic_history(router_id)
+
+    @staticmethod
+    def compatibility_feature_state(result: object, feature_key: str) -> str:
+        return compatibility_feature_state(result, feature_key)
+
+    @staticmethod
+    def _format_connection_method(value: object) -> str:
+        return _format_connection_method(value)
+
+    def open_usb_smb_manager(
+        self,
+        device: dict,
+    ) -> None:
+        router_id = self.get_selected_router_id()
+
+        if router_id is None:
+            return
+
+        router = self.database.get_router(router_id)
+
+        if not router:
+            QMessageBox.warning(
+                self,
+                "Роутер не найден",
+                "Не удалось получить параметры роутера.",
+            )
+            return
+
+        local_ip = str(router.get("local_ip") or "").strip()
+
+        if not local_ip:
+            QMessageBox.warning(
+                self,
+                "Нет локального адреса",
+                ("Для SMB-доступа у роутера должен быть указан локальный IP-адрес."),
+            )
+            return
+
+        dialog = self.smb_file_managers.get(router_id)
+
+        if dialog is None:
+            dialog = SmbFileManagerDialog(
+                router_id=router_id,
+                host=local_ip,
+                device=device,
+                parent=self,
+            )
+            dialog.finished.connect(
+                lambda _result, rid=router_id: self.smb_file_managers.pop(
+                    rid,
+                    None,
+                )
+            )
+            self.smb_file_managers[router_id] = dialog
+
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    # Journal, Settings and diagnostics
 
     def configure_journal_corner_tab(self) -> None:
         self.journal_tab_index = self.tab_titles.index("Журнал")
@@ -1350,19 +962,11 @@ class MainWindow(QMainWindow):
             "Журнал",
             self.tabs,
         )
-        self.journal_tab_button.setObjectName(
-            "journalCornerTab"
-        )
+        self.journal_tab_button.setObjectName("journalCornerTab")
         self.journal_tab_button.setCheckable(True)
-        self.journal_tab_button.setCursor(
-            Qt.CursorShape.PointingHandCursor
-        )
-        self.journal_tab_button.setToolTip(
-            "Открыть журнал роутера"
-        )
-        self.journal_tab_button.clicked.connect(
-            self.open_journal_tab
-        )
+        self.journal_tab_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.journal_tab_button.setToolTip("Открыть журнал роутера")
+        self.journal_tab_button.clicked.connect(self.open_journal_tab)
 
         corner = QWidget(self.tabs)
         corner_layout = QHBoxLayout(corner)
@@ -1382,9 +986,7 @@ class MainWindow(QMainWindow):
         if not 0 <= int(index) < len(self.tab_titles):
             return
 
-        journal_selected = (
-            self.tab_titles[int(index)] == "Журнал"
-        )
+        journal_selected = self.tab_titles[int(index)] == "Журнал"
         self.journal_tab_button.setChecked(journal_selected)
         if not journal_selected:
             return
@@ -1392,10 +994,7 @@ class MainWindow(QMainWindow):
 
     def load_current_journal_if_needed(self) -> None:
         router_id = self.get_selected_router_id()
-        if (
-            router_id is None
-            or not self.router_is_fully_connected(router_id)
-        ):
+        if router_id is None or not self.router_is_fully_connected(router_id):
             return
         self.journal_tab.set_router(router_id)
         if self.journal_tab.needs_initial_load():
@@ -1403,19 +1002,9 @@ class MainWindow(QMainWindow):
 
     def refresh_system_log(self, max_lines: int = 500) -> None:
         router_id = self.get_selected_router_id()
-        monitor = (
-            self.router_monitors.get(router_id)
-            if router_id is not None
-            else None
-        )
-        if (
-            router_id is None
-            or monitor is None
-            or not self.router_is_fully_connected(router_id)
-        ):
-            self.journal_tab.set_error(
-                "Сначала подключитесь к выбранному роутеру."
-            )
+        monitor = self.router_monitors.get(router_id) if router_id is not None else None
+        if router_id is None or monitor is None or not self.router_is_fully_connected(router_id):
+            self.journal_tab.set_error("Сначала подключитесь к выбранному роутеру.")
             return
         self.journal_tab.set_loading(True)
         monitor.request_system_log(int(max_lines))
@@ -1430,11 +1019,7 @@ class MainWindow(QMainWindow):
         if int(router_id) != self.get_selected_router_id():
             return
         if success:
-            normalized = (
-                list(entries)
-                if isinstance(entries, list)
-                else []
-            )
+            normalized = list(entries) if isinstance(entries, list) else []
             self.journal_tab.set_entries(
                 normalized,
                 message=message,
@@ -1443,28 +1028,6 @@ class MainWindow(QMainWindow):
             return
         self.journal_tab.set_error(message)
         self.statusBar().showMessage(message, 5000)
-
-    def create_dashboard_card(
-        self,
-        title: str,
-    ) -> tuple[QFrame, QVBoxLayout]:
-        card = QFrame()
-        card.setObjectName("dashboardCard")
-
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(
-            18,
-            16,
-            18,
-            16,
-        )
-        layout.setSpacing(9)
-
-        title_label = QLabel(title)
-        title_label.setObjectName("cardTitle")
-        layout.addWidget(title_label)
-
-        return card, layout
 
     def create_settings_tab(self) -> QWidget:
         """Совместимый фасад контроллера вкладки настроек."""
@@ -1503,22 +1066,6 @@ class MainWindow(QMainWindow):
             enabled=enabled,
         )
 
-    def router_is_fully_connected(
-        self,
-        router_id: int | None,
-    ) -> bool:
-        result = (
-            self.connection_results.get(router_id)
-            if router_id is not None
-            else None
-        )
-        return bool(
-            router_id is not None
-            and router_id in self.router_monitors
-            and result is not None
-            and getattr(result, "success", False)
-        )
-
     def sync_developer_mode_for_selected_router(
         self,
     ) -> None:
@@ -1537,2076 +1084,106 @@ class MainWindow(QMainWindow):
         )
 
     def update_diagnostic_controls(self) -> None:
-        router_id = self.get_selected_router_id()
-        selected = router_id is not None
-        enabled = bool(
-            selected
-            and self.developer_mode_by_router.get(
-                router_id,
-                False,
-            )
-        )
-
-        self.developer_mode_checkbox.setEnabled(selected)
-        self.create_diagnostic_button.setEnabled(enabled)
-        self.clear_diagnostic_button.setEnabled(enabled)
-        self.inspect_firmware_button.setEnabled(
-            enabled and self.firmware_inspection_worker is None
-        )
-        if hasattr(self, "compare_firmwares_button"):
-            self.compare_firmwares_button.setEnabled(
-                enabled and self.firmware_inspection_worker is None
-            )
-        if hasattr(self, "check_router_firmware_button"):
-            self.check_router_firmware_button.setEnabled(
-                enabled
-                and self.router_is_fully_connected(router_id)
-                and self.firmware_inspection_worker is None
-            )
-        if hasattr(self, "firmware_catalog_button"):
-            self.firmware_catalog_button.setEnabled(
-                enabled and self.firmware_inspection_worker is None
-            )
-        self.router_self_check_controller.update_controls()
+        return self.diagnostics_controller.update_diagnostic_controls()
 
     def open_firmware_catalog(self) -> None:
-        dialog = FirmwareCatalogDialog(
-            self.firmware_catalog_service,
-            self,
-        )
-        dialog.exec()
+        return self.diagnostics_controller.open_firmware_catalog()
 
     def inspect_firmware(self) -> None:
-        if self.firmware_inspection_worker is not None:
-            return
-        initial_directory = str(
-            self.settings.value(
-                "developer/last_firmware_directory",
-                str(Path.home()),
-            )
-            or Path.home()
-        )
-        if not Path(initial_directory).is_dir():
-            initial_directory = str(Path.home())
-        filename, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            "Выберите файл прошивки",
-            initial_directory,
-            "Образы прошивки (*.bin);;Все файлы (*)",
-        )
-        if not filename:
-            return
-
-        selected_path = Path(filename)
-        self.settings.setValue(
-            "developer/last_firmware_directory",
-            str(selected_path.parent),
-        )
-        worker = FirmwareInspectionWorker(selected_path, self)
-        self.firmware_inspection_worker = worker
-        worker.progress_changed.connect(
-            self.firmware_inspection_progress
-        )
-        worker.completed.connect(
-            self.firmware_inspection_completed
-        )
-        worker.failed.connect(self.firmware_inspection_failed)
-        worker.cancelled.connect(self.firmware_inspection_cancelled)
-        worker.finished.connect(self.firmware_inspection_finished)
-        self.update_diagnostic_controls()
-        self.diagnostic_status_label.setText(
-            f"Анализ прошивки «{selected_path.name}»..."
-        )
-        worker.start()
+        return self.diagnostics_controller.inspect_firmware()
 
     def compare_firmwares(self) -> None:
-        if self.firmware_inspection_worker is not None:
-            return
-        initial_directory = str(
-            self.settings.value(
-                "developer/last_firmware_directory",
-                str(Path.home()),
-            )
-            or Path.home()
-        )
-        if not Path(initial_directory).is_dir():
-            initial_directory = str(Path.home())
-
-        first_filename, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            "Выберите первую прошивку",
-            initial_directory,
-            "Образы прошивки (*.bin);;Все файлы (*)",
-        )
-        if not first_filename:
-            return
-        first_path = Path(first_filename)
-
-        second_filename, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            "Выберите вторую прошивку",
-            str(first_path.parent),
-            "Образы прошивки (*.bin);;Все файлы (*)",
-        )
-        if not second_filename:
-            return
-        second_path = Path(second_filename)
-        try:
-            same_file = first_path.resolve() == second_path.resolve()
-        except OSError:
-            same_file = first_path == second_path
-        if same_file:
-            QMessageBox.information(
-                self,
-                "Сравнение прошивок",
-                "Выберите два разных файла прошивки.",
-            )
-            return
-
-        self.settings.setValue(
-            "developer/last_firmware_directory",
-            str(second_path.parent),
-        )
-        worker = FirmwareComparisonWorker(
-            first_path,
-            second_path,
-            self,
-        )
-        self.firmware_inspection_worker = worker
-        worker.progress_changed.connect(self.firmware_inspection_progress)
-        worker.completed.connect(self.firmware_comparison_completed)
-        worker.failed.connect(self.firmware_inspection_failed)
-        worker.cancelled.connect(self.firmware_inspection_cancelled)
-        worker.finished.connect(self.firmware_inspection_finished)
-        self.update_diagnostic_controls()
-        self.diagnostic_status_label.setText(
-            f"Сравнение «{first_path.name}» и «{second_path.name}»..."
-        )
-        worker.start()
+        return self.diagnostics_controller.compare_firmwares()
 
     def check_firmware_for_selected_router(self) -> None:
-        if self.firmware_inspection_worker is not None:
-            return
-        router_id = self.get_selected_router_id()
-        if not self.router_is_fully_connected(router_id):
-            QMessageBox.warning(
-                self,
-                "Проверка прошивки",
-                "Для точного сопоставления сначала подключитесь к роутеру.",
-            )
-            return
-        result = self.connection_results.get(router_id)
-        if result is None:
-            return
+        return self.diagnostics_controller.check_firmware_for_selected_router()
 
-        router = next(
-            (
-                item
-                for item in self.routers
-                if int(item.get("id", -1)) == int(router_id or -1)
-            ),
-            {},
-        )
-        profile = getattr(result, "compatibility_profile", None)
-        if not isinstance(profile, dict):
-            profile = {}
-        capabilities = getattr(result, "router_capabilities", None)
-        if not isinstance(capabilities, dict):
-            capabilities = {}
-        router_name = str(
-            router.get("name")
-            or getattr(result, "model", "")
-            or "Выбранный роутер"
-        )
-        router_model = str(
-            getattr(result, "model", "")
-            or profile.get("model")
-            or ""
-        )
-        current_version = str(
-            getattr(result, "version", "")
-            or profile.get("release")
-            or ""
-        )
-        router_wifi_mode = str(
-            profile.get("wifi_management_mode")
-            or capabilities.get("wifi_management_mode")
-            or ""
-        )
-
-        initial_directory = str(
-            self.settings.value(
-                "developer/last_firmware_directory",
-                str(Path.home()),
-            )
-            or Path.home()
-        )
-        if not Path(initial_directory).is_dir():
-            initial_directory = str(Path.home())
-        filename, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            f"Выберите прошивку для «{router_name}»",
-            initial_directory,
-            "Образы прошивки (*.bin);;Все файлы (*)",
-        )
-        if not filename:
-            return
-
-        selected_path = Path(filename)
-        self.settings.setValue(
-            "developer/last_firmware_directory",
-            str(selected_path.parent),
-        )
-        worker = FirmwareRouterCheckWorker(
-            selected_path,
-            router_name=router_name,
-            router_model=router_model,
-            current_version=current_version,
-            router_wifi_mode=router_wifi_mode,
-            parent=self,
-        )
-        self.firmware_inspection_worker = worker
-        worker.progress_changed.connect(self.firmware_inspection_progress)
-        worker.completed.connect(self.firmware_router_check_completed)
-        worker.failed.connect(self.firmware_inspection_failed)
-        worker.cancelled.connect(self.firmware_inspection_cancelled)
-        worker.finished.connect(self.firmware_inspection_finished)
-        self.update_diagnostic_controls()
-        self.diagnostic_status_label.setText(
-            f"Проверка «{selected_path.name}» для «{router_name}»..."
-        )
-        worker.start()
-
-    def firmware_inspection_progress(
-        self,
-        percentage: int,
-        message: str,
-    ) -> None:
-        self.diagnostic_status_label.setText(
-            f"{message} {max(0, min(100, int(percentage)))}%"
-        )
+    def firmware_inspection_progress(self, percentage: int, message: str) -> None:
+        return self.diagnostics_controller.firmware_inspection_progress(percentage, message)
 
     def firmware_inspection_completed(self, result: object) -> None:
-        saved = self.firmware_catalog_service.upsert_inspection(result)
-        self.diagnostic_status_label.setText(
-            (
-                "Анализ завершён, запись добавлена в каталог."
-                if saved is not None
-                else "Анализ завершён, но каталог сохранить не удалось."
-            )
-        )
-        if self._shutdown_in_progress:
-            return
-        dialog = FirmwareInspectionDialog(result, self)
-        dialog.exec()
+        return self.diagnostics_controller.firmware_inspection_completed(result)
 
     def firmware_comparison_completed(self, result: object) -> None:
-        first_saved = self.firmware_catalog_service.upsert_inspection(
-            result.first
-        )
-        second_saved = self.firmware_catalog_service.upsert_inspection(
-            result.second
-        )
-        self.diagnostic_status_label.setText(
-            (
-                "Сравнение завершено, обе записи добавлены в каталог."
-                if first_saved is not None and second_saved is not None
-                else "Сравнение завершено, но каталог сохранён не полностью."
-            )
-        )
-        if self._shutdown_in_progress:
-            return
-        dialog = FirmwareComparisonDialog(result, self)
-        dialog.exec()
+        return self.diagnostics_controller.firmware_comparison_completed(result)
 
     def firmware_router_check_completed(self, result: object) -> None:
-        saved = self.firmware_catalog_service.record_router_check(result)
-        self.diagnostic_status_label.setText(
-            (
-                "Проверка завершена, вердикт сохранён в каталоге."
-                if saved is not None
-                else "Проверка завершена, но каталог сохранить не удалось."
-            )
-        )
-        if self._shutdown_in_progress:
-            return
-        dialog = FirmwareRouterCheckDialog(result, self)
-        dialog.exec()
+        return self.diagnostics_controller.firmware_router_check_completed(result)
 
     def firmware_inspection_failed(self, message: str) -> None:
-        text = str(message or "Не удалось проанализировать прошивку.")
-        self.diagnostic_status_label.setText(text)
-        if not self._shutdown_in_progress:
-            QMessageBox.warning(
-                self,
-                "Анализ прошивки",
-                text,
-            )
+        return self.diagnostics_controller.firmware_inspection_failed(message)
 
     def firmware_inspection_cancelled(self) -> None:
-        self.diagnostic_status_label.setText("Анализ прошивки отменён.")
+        return self.diagnostics_controller.firmware_inspection_cancelled()
 
     def firmware_inspection_finished(self) -> None:
-        worker = self.sender()
-        if worker is self.firmware_inspection_worker:
-            self.firmware_inspection_worker = None
-        if isinstance(
-            worker,
-            (
-                FirmwareInspectionWorker,
-                FirmwareComparisonWorker,
-                FirmwareRouterCheckWorker,
-            ),
-        ):
-            worker.deleteLater()
-        if not self._shutdown_in_progress:
-            self.update_diagnostic_controls()
+        return self.diagnostics_controller.firmware_inspection_finished()
 
-    def diagnostic_application_settings(
-        self,
-    ) -> dict[str, object]:
-        return {
-            "application_version": APP_VERSION,
-            "monitor_interval_ms": self.monitor_interval_ms,
-            "auto_refresh_enabled": bool(
-                self.auto_refresh_checkbox.isChecked()
-            ),
-            "reachability_checks_enabled": bool(
-                self.reachability_checkbox.isChecked()
-            ),
-            "selected_router_id": self.get_selected_router_id(),
-            "developer_mode_enabled": bool(
-                self.developer_mode_checkbox.isChecked()
-            ),
-            "last_diagnostic_directory": str(
-                self.settings.value(
-                    "developer/last_directory",
-                    "",
-                )
-                or ""
-            ),
-        }
+    def diagnostic_application_settings(self) -> dict[str, object]:
+        return self.diagnostics_controller.diagnostic_application_settings()
 
     def create_diagnostic_archive(self) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не выбран",
-                "Выберите роутер.",
-            )
-            return
-
-        initial_directory = str(
-            self.settings.value(
-                "developer/last_directory",
-                str(DIAGNOSTICS_EXPORT_DIR),
-            )
-        )
-        if not Path(initial_directory).is_dir():
-            try:
-                DIAGNOSTICS_EXPORT_DIR.mkdir(
-                    parents=True,
-                    exist_ok=True,
-                )
-                initial_directory = str(DIAGNOSTICS_EXPORT_DIR)
-            except OSError:
-                initial_directory = str(Path.home())
-
-        directory = QFileDialog.getExistingDirectory(
-            self,
-            "Папка для диагностического архива",
-            initial_directory,
-        )
-
-        if not directory:
-            return
-
-        self.settings.setValue(
-            "developer/last_directory",
-            directory,
-        )
-
-        self.create_diagnostic_button.setEnabled(False)
-        self.clear_diagnostic_button.setEnabled(False)
-        self.diagnostic_status_label.setText(
-            "Создание диагностического архива..."
-        )
-
-        monitor = self.router_monitors.get(router_id)
-        application_settings = (
-            self.diagnostic_application_settings()
-        )
-
-        if (
-            monitor is not None
-            and self.router_is_fully_connected(router_id)
-        ):
-            monitor.request_diagnostic_archive(
-                directory,
-                application_settings=application_settings,
-            )
-            return
-
-        try:
-            archive_path = DiagnosticsService(
-                database=self.database
-            ).create_offline_archive(
-                destination=directory,
-                router_id=router_id,
-                application_settings=application_settings,
-                last_result=self.last_monitor_results.get(router_id),
-            )
-        except Exception as error:
-            self.diagnostic_action_completed(
-                router_id,
-                "create",
-                False,
-                str(error),
-            )
-            return
-
-        self.diagnostic_action_completed(
-            router_id,
-            "create",
-            True,
-            str(archive_path),
-        )
+        return self.diagnostics_controller.create_diagnostic_archive()
 
     def clear_diagnostic_data(self) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        answer = ask_yes_no(
-            self,
-            "Очистить диагностику",
-            (
-                "Удалить накопленные RCI-снимки, журнал "
-                "диагностических событий и локальную историю "
-                "попыток подключения?"
-            ),
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        self.create_diagnostic_button.setEnabled(False)
-        self.clear_diagnostic_button.setEnabled(False)
-        self.diagnostic_status_label.setText(
-            "Очистка диагностических данных..."
-        )
-
-        monitor = self.router_monitors.get(router_id)
-        if (
-            monitor is not None
-            and self.router_is_fully_connected(router_id)
-        ):
-            monitor.request_clear_diagnostics()
-        else:
-            DiagnosticsService(
-                database=self.database
-            ).clear_local_data(router_id)
-            self.diagnostic_action_completed(
-                router_id,
-                "clear",
-                True,
-                "Локальная история диагностики очищена.",
-            )
+        return self.diagnostics_controller.clear_diagnostic_data()
 
     def diagnostic_action_completed(
-        self,
-        router_id: int,
-        action: str,
-        success: bool,
-        message: str,
+        self, router_id: int, action: str, success: bool, message: str
     ) -> None:
-        if router_id != self.get_selected_router_id():
-            return
-
-        self.update_diagnostic_controls()
-
-        if action == "create":
-            if success:
-                self.diagnostic_status_label.setText(
-                    f"Архив создан: {message}"
-                )
-                QMessageBox.information(
-                    self,
-                    "Диагностический архив создан",
-                    message,
-                )
-            else:
-                self.diagnostic_status_label.setText(
-                    f"Ошибка создания архива: {message}"
-                )
-                QMessageBox.warning(
-                    self,
-                    "Архив не создан",
-                    message,
-                )
-            return
-
-        if action == "clear":
-            if success:
-                self.diagnostic_status_label.setText(
-                    "Диагностические данные очищены."
-                )
-                QMessageBox.information(
-                    self,
-                    "Диагностика",
-                    message,
-                )
-            else:
-                self.diagnostic_status_label.setText(
-                    f"Ошибка очистки: {message}"
-                )
-                QMessageBox.warning(
-                    self,
-                    "Диагностика",
-                    message,
-                )
-
-    def connect_signals(self) -> None:
-        self.connect_button.clicked.connect(
-            self.connect_selected_router
-        )
-        self.disconnect_button.clicked.connect(
-            self.disconnect_selected_router
-        )
-        self.refresh_button.clicked.connect(
-            self.refresh_all_routers
-        )
-        self.auto_refresh_checkbox.toggled.connect(
-            self.toggle_auto_refresh
-        )
-        self.reachability_checkbox.toggled.connect(
-            self.toggle_reachability_checks
-        )
-        self.refresh_interval_combo.currentTextChanged.connect(
-            self.change_refresh_interval
-        )
-        self.add_button.clicked.connect(
-            self.open_add_router_dialog
-        )
-        self.edit_button.clicked.connect(
-            self.open_edit_router_dialog
-        )
-        self.delete_button.clicked.connect(
-            self.delete_selected_router
-        )
-        self.router_list.currentItemChanged.connect(
-            self.router_selected
-        )
-        self.router_list.router_order_changed.connect(
-            self.save_router_order
-        )
-        self.search_input.textChanged.connect(
-            self.filter_routers
+        return self.diagnostics_controller.diagnostic_action_completed(
+            router_id, action, success, message
         )
 
-    def load_routers(self) -> None:
-        selected_router_id = (
-            self.get_selected_router_id()
-        )
-
-        if selected_router_id is None:
-            selected_router_id = self.saved_router_selection()
-        def fingerprint(r):
-            return r.get("local_ip"), r.get("keendns"), r.get("connection_mode")
-        previous_profiles = {r["id"]: fingerprint(r) for r in self.routers}
-
-        try:
-            self.routers = (
-                self.database.get_routers()
-            )
-
-        except sqlite3.Error as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка базы данных",
-                str(error),
-            )
-            self.routers = []
-
-        self.router_profiles_by_id = {int(router["id"]): router for router in self.routers}
-        unchanged = {r["id"] for r in self.routers
-                     if previous_profiles.get(r["id"]) == fingerprint(r)}
-        for mapping in (self.router_reachability, self.router_reachable_address):
-            for rid in set(mapping) - unchanged:
-                mapping.pop(rid, None)
-        self.stale_router_reachability.intersection_update(unchanged)
-        self.persisted_router_status = {
-            int(router["id"]): bool(
-                router.get("status")
-            )
-            for router in self.routers
-        }
-        active_ids = set(
-            self.persisted_router_status
-        )
-        self.router_self_check_controller.load_results(active_ids)
-        self.last_seen_persisted_at = {
-            router_id: timestamp
-            for router_id, timestamp
-            in self.last_seen_persisted_at.items()
-            if router_id in active_ids
-        }
-
-        if self.search_input.text().strip():
-            self.filter_routers(self.search_input.text())
-        else:
-            self.display_routers(self.routers, selected_router_id=selected_router_id)
-
-        if hasattr(
-            self,
-            "router_status_worker",
-        ):
-            self.router_status_worker.set_routers(
-                self.routers
-            )
-
-        self.statusBar().showMessage(
-            f"Загружено роутеров: "
-            f"{len(self.routers)}"
-        )
-
-    def display_routers(
-        self,
-        routers: list[dict],
-        selected_router_id: int | None = None,
-    ) -> None:
-        blocker = QSignalBlocker(self.router_list)
-        self.router_items_by_id.clear()
-        self.router_list.clear()
-        selected_row = -1
-        visible_ids = {
-            int(router["id"])
-            for router in routers
-        }
-        complete_ids = self.router_profiles_by_id.keys()
-        reordering_enabled = bool(
-            len(routers) > 1
-            and visible_ids == complete_ids
-            and not self.search_input.text().strip()
-        )
-        self.router_list.set_reordering_enabled(
-            reordering_enabled
-        )
-
-        for row, router in enumerate(routers):
-            router_id = int(router["id"])
-            reachability = (
-                self.router_reachability.get(
-                    router_id
-                )
-            )
-            monitor_result = self.connection_results.get(
-                router_id
-            )
-
-            if (
-                reachability is None
-                and monitor_result is not None
-                and bool(
-                    getattr(
-                        monitor_result,
-                        "success",
-                        False,
-                    )
-                )
-            ):
-                # Активная RCI-сессия сама подтверждает
-                # доступность подключённого роутера.
-                reachability = True
-
-            status_state = self.router_status_state(
-                reachability,
-                checks_enabled=(
-                    self.reachability_checkbox.isChecked()
-                ),
-            )
-
-            item = QListWidgetItem(
-                str(router["name"])
-            )
-            item.setData(
-                self.ROUTER_ID_ROLE,
-                router["id"],
-            )
-            item.setData(
-                self.ROUTER_STATUS_ROLE,
-                status_state,
-            )
-            # Перестановка реализована вручную в RouterListWidget.
-            # Нативные флаги Qt DnD намеренно отключены, чтобы Qt
-            # не удалял исходный элемент второй раз после переноса.
-            item_flags = item.flags()
-            item_flags &= ~Qt.ItemFlag.ItemIsDragEnabled
-            item_flags &= ~Qt.ItemFlag.ItemIsDropEnabled
-            item.setFlags(item_flags)
-
-            self._describe_router_row(item, router, status_state)
-
-            self.router_list.addItem(item)
-            self.router_items_by_id[router_id] = item
-
-            if router["id"] == selected_router_id:
-                selected_row = row
-
-        if selected_row >= 0:
-            self.router_list.setCurrentRow(
-                selected_row
-            )
-
-        filtered = bool(self.search_input.text().strip())
-        if selected_row < 0 and not filtered and self.router_list.count() > 0:
-            self.router_list.setCurrentRow(0)
-
-        del blocker
-        self.router_selected(
-            self.router_list.currentItem(), None, persist_selection=not filtered
-        )
-
-    def _describe_router_row(self, item, profile, state):
-        rid = int(profile["id"])
-        # An auth failure is actionable and different from an unreachable host.
-        auth = self.last_monitor_results.get(rid)
-        if state in {"online", "checking"} and rid in self.stale_router_reachability:
-            state = "stale"
-        elif (state in {"online", "checking"} and rid in self.router_monitors
-              and getattr(auth, "connection_state", "") == "authentication_required"):
-            state = "authentication"
-        words = {"online": "В сети", "offline": "Недоступен с этого ПК",
-                 "checking": "Проверка…", "unknown": "Проверка приостановлена",
-                 "authentication": "Требуется вход",
-                 "stale": "Доступность не подтверждена · проверяем"}
-        route = self.router_reachable_address.get(rid, "")
-        subtitle = words[state]
-        if state == "online" and route:
-            remote = parse_endpoint(profile.get("keendns"), remote=True)
-            subtitle += " · " + ("KeenDNS" if remote and route == remote.url else "Локально")
-        item.setData(self.ROUTER_STATUS_ROLE, state)
-        item.setData(ROUTER_DETAIL_ROLE, subtitle)
-        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{profile['name']}. {subtitle}")
-        details = [str(profile["name"]), subtitle]
-        for key, name in (("local_ip", "Локальный IP"), ("keendns", "KeenDNS"), ("group_name", "Группа")):
-            if profile.get(key):
-                details.append(f"{name}: {profile[key]}")
-        if state == "online" and route:
-            details.append(f"Доступен через: {route}")
-        item.setToolTip("\n".join(details))
-
-    def save_router_order(
-        self,
-        router_ids: list[int],
-    ) -> None:
-        """Сохраняет порядок после внутреннего drag-and-drop."""
-        if self.search_input.text().strip():
-            self.statusBar().showMessage(
-                "Изменение порядка недоступно во время поиска",
-                4000,
-            )
-            self.load_routers()
-            return
-
-        normalized = [int(value) for value in router_ids]
-        expected_ids = {
-            int(router["id"])
-            for router in self.routers
-        }
-
-        if set(normalized) != expected_ids:
-            self.statusBar().showMessage(
-                "Не удалось сохранить неполный порядок роутеров",
-                5000,
-            )
-            self.load_routers()
-            return
-
-        try:
-            self.database.set_router_order(normalized)
-        except (sqlite3.Error, ValueError) as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка сохранения порядка",
-                str(error),
-            )
-            self.load_routers()
-            return
-
-        routers_by_id = {
-            int(router["id"]): router
-            for router in self.routers
-        }
-        reordered: list[dict] = []
-
-        for sort_order, router_id in enumerate(normalized):
-            router = routers_by_id[router_id]
-            router["sort_order"] = sort_order
-            reordered.append(router)
-
-        self.routers = reordered
-
-        if hasattr(self, "router_status_worker"):
-            self.router_status_worker.set_routers(
-                self.routers
-            )
-
-        self.statusBar().showMessage(
-            "Порядок роутеров сохранён",
-            3000,
-        )
-
-    def get_selected_router_id(
-        self,
-    ) -> int | None:
-        current_item = (
-            self.router_list.currentItem()
-        )
-
-        if current_item is None:
-            return None
-
-        return current_item.data(
-            self.ROUTER_ID_ROLE
-        )
-
-    def set_router_monitor_ui_state(
-        self,
-        state: str,
-    ) -> None:
-        self.router_action_panel.set_state(state)
-        self.update_fleet_overview()
-        self._update_router_management_actions()
-        self._update_global_router_actions()
-
-    def _router_is_busy(
-        self,
-        router_id: int | None,
-    ) -> bool:
-        if router_id is None:
-            return False
-
-        normalized = int(router_id)
-        return (
-            normalized in self.router_monitors
-            or normalized in self.stopping_router_monitors
-        )
-
-    def router_monitor_ui_state(
-        self,
-        router_id: int | None,
-    ) -> str:
-        if router_id is None:
-            return "none"
-        normalized = int(router_id)
-
-        if normalized in self.stopping_router_monitors:
-            return "disconnected"
-
-        if normalized not in self.router_monitors:
-            return "disconnected"
-
-        result = self.last_monitor_results.get(normalized)
-
-        if result is None:
-            return "connecting"
-
-        if bool(getattr(result, "success", False)):
-            return "connected"
-
-        if (
-            str(
-                getattr(result, "connection_state", "")
-                or ""
-            ).strip().lower()
-            == "authentication_required"
-        ):
-            return "authentication_required"
-
-        if bool(
-            getattr(
-                result,
-                "transient_failure_suppressed",
-                False,
-            )
-        ):
-            connection_state = str(
-                getattr(result, "connection_state", "")
-                or ""
-            ).strip().lower()
-            return (
-                "retrying"
-                if connection_state == "retrying"
-                else "unstable"
-            )
-
-        return "reconnecting"
-
-    def _update_router_management_actions(self) -> None:
-        router_id = self.get_selected_router_id()
-        has_selection = router_id is not None
-        busy = self._router_is_busy(router_id)
-        enabled = has_selection and not busy
-
-        self.edit_button.setEnabled(enabled)
-        self.delete_button.setEnabled(enabled)
-
-        if busy:
-            reason = (
-                "Сначала отключите роутер и дождитесь "
-                "остановки мониторинга"
-            )
-            self.edit_button.setToolTip(reason)
-            self.delete_button.setToolTip(reason)
-        elif has_selection:
-            self.edit_button.setToolTip(
-                "Изменить параметры выбранного роутера"
-            )
-            self.delete_button.setToolTip(
-                "Удалить выбранный роутер"
-            )
-        else:
-            self.edit_button.setToolTip(
-                "Сначала выберите роутер"
-            )
-            self.delete_button.setToolTip(
-                "Сначала выберите роутер"
-            )
-
-    def _update_global_router_actions(self) -> None:
-        active_count = len(self.router_monitors)
-        self.refresh_button.setEnabled(active_count > 0 or bool(self.routers and self.reachability_checkbox.isChecked()))
-        self.refresh_button.setToolTip(
-            (
-                "Обновить все подключённые роутеры "
-                f"({active_count})"
-                if active_count
-                else "Проверить доступность сохранённых роутеров"
-            )
-        )
-
-    def open_add_router_dialog(self) -> None:
-        dialog = AddRouterDialog(self)
-
-        if (
-            dialog.exec()
-            != AddRouterDialog.DialogCode.Accepted
-        ):
-            return
-
-        data = dialog.get_data()
-
-        try:
-            router_id = (
-                self.database.add_router(**data)
-            )
-
-        except sqlite3.IntegrityError:
-            QMessageBox.warning(
-                self,
-                "Не удалось сохранить",
-                (
-                    "Роутер с таким KeenDNS-адресом "
-                    "уже существует."
-                ),
-            )
-            return
-
-        except (
-            sqlite3.Error,
-            ValueError,
-            CredentialStoreError,
-        ) as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка сохранения",
-                str(error),
-            )
-            return
-
-        self.load_routers()
-        self.select_router_by_id(router_id)
-
-        self.statusBar().showMessage(
-            f"Роутер «{data['name']}» добавлен",
-            5000,
-        )
-
-    def open_edit_router_dialog(self) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        if self._router_is_busy(router_id):
-            QMessageBox.warning(
-                self,
-                "Подключение выполняется",
-                (
-                    "Нельзя изменять роутер, пока работает "
-                    "или завершается мониторинг."
-                ),
-            )
-            return
-
-        router = self.database.get_router(
-            router_id
-        )
-
-        if router is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не найден",
-                "Запись отсутствует в базе данных.",
-            )
-            return
-
-        dialog = AddRouterDialog(
-            self,
-            router_data=router,
-        )
-
-        if (
-            dialog.exec()
-            != AddRouterDialog.DialogCode.Accepted
-        ):
-            return
-
-        data = dialog.get_data()
-
-        try:
-            self.database.update_router(
-                router_id=router_id,
-                **data,
-            )
-
-        except sqlite3.IntegrityError:
-            QMessageBox.warning(
-                self,
-                "Не удалось сохранить",
-                (
-                    "Другой роутер уже использует "
-                    "такой KeenDNS-адрес."
-                ),
-            )
-            return
-
-        except (
-            sqlite3.Error,
-            ValueError,
-            CredentialStoreError,
-        ) as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка сохранения",
-                str(error),
-            )
-            return
-
-        self.connection_results.pop(
-            router_id,
-            None,
-        )
-        self.last_monitor_results.pop(router_id, None)
-
-        self.load_routers()
-        self.select_router_by_id(router_id)
-
-        self.statusBar().showMessage(
-            f"Роутер «{data['name']}» изменён",
-            5000,
-        )
-
-    def delete_selected_router(self) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        if self._router_is_busy(router_id):
-            QMessageBox.warning(
-                self,
-                "Подключение выполняется",
-                (
-                    "Сначала отключите роутер и дождитесь "
-                    "остановки мониторинга."
-                ),
-            )
-            return
-
-        router = self.database.get_router(
-            router_id
-        )
-
-        if router is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не найден",
-                "Запись отсутствует в базе данных.",
-            )
-            return
-
-        answer = ask_yes_no(
-            self,
-            "Удалить роутер",
-            (
-                f"Удалить роутер "
-                f"«{router['name']}»?\n\n"
-                "Это действие нельзя отменить."
-            ),
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            self.database.delete_router(
-                router_id
-            )
-
-        except (
-            sqlite3.Error,
-            CredentialStoreError,
-        ) as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка удаления",
-                str(error),
-            )
-            return
-
-        self.connection_results.pop(
-            router_id,
-            None,
-        )
-        self.last_monitor_results.pop(router_id, None)
-
-        self.load_routers()
-
-        self.statusBar().showMessage(
-            f"Роутер «{router['name']}» удалён",
-            5000,
-        )
-
-    def router_selected(
-        self,
-        current: QListWidgetItem | None,
-        previous: QListWidgetItem | None,
-        *,
-        persist_selection: bool = True,
-    ) -> None:
-        self.router_connection_controller.router_selected(current, previous)
-        if current is not None and persist_selection:
-            self.settings.setValue("workspace/last_router_id", current.data(self.ROUTER_ID_ROLE))
-        self.update_fleet_overview()
-
-    def saved_router_selection(self) -> int | None:
-        try:
-            return int(self.settings.value("workspace/last_router_id", 0)) or None
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-    def show_router_information(
-        self,
-        router: dict,
-        *,
-        preserve_live_content: bool = False,
-    ) -> None:
-        router_id = int(router.get("id") or 0)
-        if hasattr(self, "journal_tab"):
-            self.journal_tab.set_router(
-                router_id if router_id > 0 else None
-            )
-        status_text = "● Сессия открыта" if preserve_live_content else "Сессия не открыта"
-
-        router_title = str(
-            router.get("name") or "Без названия"
-        )
-        self.router_title.setText(router_title)
-        self.router_title.setToolTip(router_title)
-        self.status_label.setText(status_text)
-        self.router_address_links.set_addresses(
-            local_ip=router.get("local_ip"),
-            keendns=router.get("keendns"),
-        )
-        self.connected_address_label.setText(
-            "Фактический адрес: —\n"
-            "Подключение: —"
-        )
-
-        # При переходе между двумя подключёнными роутерами
-        # сохранённый снимок следующего роутера будет применён ниже
-        # в том же событии Qt. Не подменяем рабочие вкладки
-        # офлайн-страницами между этими двумя обновлениями: это
-        # устраняет видимое мерцание и позволяет обновить карточки
-        # на месте. Для офлайн-роутера полная очистка сохраняется.
-        if not preserve_live_content:
-            self.clear_router_state()
-
-    def clear_router_state(self) -> None:
-        """
-        Полностью очищает динамические данные выбранного роутера.
-
-        Метод вызывается при запуске, переключении роутера,
-        ручном отключении и потере соединения.
-        """
-        self.set_router_content_connected(False)
-        self.clear_live_information()
-        self.sync_developer_mode_for_selected_router()
-
-    def clear_live_information(self) -> None:
-        # Основная информация.
-        self.model_label.clear()
-        self.version_label.clear()
-        self.uptime_label.clear()
-        self.clear_port_cards()
-        self.port_overview.clear()
-        self.rescue_mode_switch.clear()
-
-        # CPU и RAM.
-        self.cpu_metric.clear_metric()
-        self.ram_metric.clear_metric()
-
-        # Подключения: без надписи-заглушки.
-        self.clear_internet_connection_cards()
-
-        if hasattr(self, "internet_tab"):
-            self.internet_tab.clear()
-
-        # Wi-Fi и клиенты: без надписи-заглушки.
-        self.clear_wifi_network_cards()
-
-        if hasattr(self, "wifi_tab"):
-            self.wifi_tab.clear()
-
-        if hasattr(self, "clients_tab"):
-            self.clients_tab.clear(reset_controls=False)
-
-        if hasattr(self, "journal_tab"):
-            self.journal_tab.clear(reset_controls=False)
-
-        # Удаляем возможную временную плашку состояния.
-        wrapper = getattr(
-            self,
-            "wifi_network_empty_wrapper",
-            None,
-        )
-
-        if wrapper is not None:
-            self.wifi_networks_layout.removeWidget(
-                wrapper
-            )
-            wrapper.deleteLater()
-            self.wifi_network_empty_wrapper = None
-            self.wifi_network_empty_label = None
-
-        # Удаляем обычную пустую подпись, если она была создана.
-        empty_label = getattr(
-            self,
-            "wifi_network_empty_label",
-            None,
-        )
-
-        if (
-            empty_label is not None
-            and empty_label.parent() is not None
-        ):
-            self.wifi_networks_layout.removeWidget(
-                empty_label
-            )
-            empty_label.deleteLater()
-            self.wifi_network_empty_label = None
-
-    def clear_router_information(self) -> None:
-        self.router_title.setText(
-            "Информация о роутере"
-        )
-        self.router_title.setToolTip("")
-        self.status_label.clear()
-        self.router_address_links.clear_addresses()
-        self.connected_address_label.setText(
-            "Фактический адрес: —\n"
-            "Подключение: —"
-        )
-
-        self.clear_router_state()
-        self.set_router_monitor_ui_state("none")
-
-    def filter_routers(
-        self,
-        search_text: str,
-    ) -> None:
-        search_text = search_text.strip().lower()
-        selected_router_id = self.get_selected_router_id()
-        if selected_router_id is None:
-            selected_router_id = self.saved_router_selection()
-
-        if not search_text:
-            self.display_routers(
-                self.routers,
-                selected_router_id=selected_router_id,
-            )
-            return
-
-        filtered_routers = []
-
-        for router in self.routers:
-            searchable_text = " ".join(
-                [
-                    router.get("name") or "",
-                    router.get("local_ip") or "",
-                    router.get("keendns") or "",
-                    router.get("group_name") or "",
-                ]
-            ).lower()
-
-            if search_text in searchable_text:
-                filtered_routers.append(router)
-
-        self.display_routers(
-            filtered_routers,
-            selected_router_id=selected_router_id,
-        )
-
-    def toggle_auto_refresh(
-        self,
-        enabled: bool,
-    ) -> None:
-        self.router_connection_controller.toggle_auto_refresh(enabled)
-
-    def toggle_reachability_checks(
-        self,
-        enabled: bool,
-    ) -> None:
-        self.stale_router_reachability.clear()
-        self.router_connection_controller.toggle_reachability_checks(enabled)
-
-    def change_refresh_interval(
-        self,
-        interval_name: str,
-    ) -> None:
-        self.router_connection_controller.change_refresh_interval(
-            interval_name
-        )
-
-    def refresh_all_routers(
-        self,
-        checked: bool = False,
-        *,
-        announce: bool = True,
-    ) -> None:
-        self.router_connection_controller.refresh_all(
-            checked,
-            announce=announce,
-        )
-
-    def refresh_selected_router(self) -> None:
-        self.router_connection_controller.refresh_selected()
-
-    def connect_selected_router(self) -> None:
-        self.router_connection_controller.connect_selected()
-
-    def connection_completed(
-        self,
-        router_id: int,
-        result,
-    ) -> None:
-        self.router_connection_controller.connection_completed(
-            router_id,
-            result,
-        )
-
-    def persist_router_monitor_status(
-        self,
-        *,
-        router_id: int,
-        is_online: bool,
-    ) -> None:
-        """Сохраняет статус без постоянной записи SQLite."""
-        router_id = int(router_id)
-        is_online = bool(is_online)
-        previous = self.persisted_router_status.get(
-            router_id
-        )
-        now = monotonic()
-        last_seen_write = (
-            self.last_seen_persisted_at.get(
-                router_id,
-                0.0,
-            )
-        )
-        status_changed = (
-            previous is None
-            or previous != is_online
-        )
-        touch_last_seen = (
-            is_online
-            and (
-                status_changed
-                or now - last_seen_write
-                >= self.last_seen_write_interval_seconds
-            )
-        )
-
-        if not status_changed and not touch_last_seen:
-            return
-
-        self.database.update_router_status(
-            router_id=router_id,
-            status=is_online,
-            touch_last_seen=touch_last_seen,
-        )
-        self.persisted_router_status[
-            router_id
-        ] = is_online
-
-        if touch_last_seen:
-            self.last_seen_persisted_at[
-                router_id
-            ] = now
-
-        for router in self.routers:
-            if int(router.get("id", -1)) == router_id:
-                router["status"] = int(is_online)
-                break
-
-    @staticmethod
-    def percentage_value(
-        value: str | None,
-    ) -> int:
-        if not value:
-            return 0
-
-        try:
-            number = float(
-                str(value).replace("%", "").strip()
-            )
-        except ValueError:
-            return 0
-
-        return max(
-            0,
-            min(100, round(number)),
-        )
-
-    def clear_internet_connection_cards(
-        self,
-    ) -> None:
-        for card in self.internet_connection_cards.values():
-            self.internet_connections_layout.removeWidget(
-                card
-            )
-            card.hide()
-            card.deleteLater()
-
-        self.internet_connection_cards = {}
-
-        if self.internet_connection_empty_label is not None:
-            self.internet_connections_layout.removeWidget(
-                self.internet_connection_empty_label
-            )
-            self.internet_connection_empty_label.hide()
-            self.internet_connection_empty_label.deleteLater()
-            self.internet_connection_empty_label = None
-
-        self.internet_connections_container.updateGeometry()
-
-    def show_empty_internet_state(
-        self,
-        message: str,
-    ) -> None:
-        if self.internet_connection_empty_label is None:
-            self.internet_connection_empty_label = QLabel()
-            self.internet_connection_empty_label.setAlignment(
-                Qt.AlignmentFlag.AlignCenter
-            )
-            self.internet_connection_empty_label.setObjectName(
-                "emptyInternetState"
-            )
-            self.internet_connections_layout.addWidget(
-                self.internet_connection_empty_label
-            )
-
-        if (
-            self.internet_connection_empty_label.text()
-            != message
-        ):
-            self.internet_connection_empty_label.setText(
-                message
-            )
-        self.internet_connection_empty_label.show()
-
-    def connection_history(
-        self,
-        router_id: int,
-        interface_id: str,
-    ) -> TrafficHistory:
-        key = (
-            router_id,
-            interface_id,
-        )
-
-        if key not in self.traffic_history:
-            self.traffic_history[key] = {
-                "rx": deque(maxlen=90),
-                "tx": deque(maxlen=90),
-                "time": deque(maxlen=90),
-                "last_sample_time": None,
-            }
-
-        return self.traffic_history[key]
+    # Network operation façade, receiving Qt signals on the window thread
 
     def open_wifi_network_creation(self) -> None:
-        router_id = self.get_selected_router_id()
+        return self.wifi_actions_controller.open_wifi_network_creation()
 
-        if router_id is None:
-            return
+    def open_wifi_network_edit(self, network: object) -> None:
+        return self.wifi_actions_controller.open_wifi_network_edit(network)
 
-        monitor = self.router_monitors.get(router_id)
-
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        capabilities = dict(
-            getattr(
-                self.wifi_tab,
-                "capabilities",
-                {},
-            )
-        )
-        if (
-            not bool(capabilities.get("mws_supported", True))
-            and not bool(capabilities.get("legacy_supported", False))
-        ):
-            QMessageBox.warning(
-                self,
-                "Создание сети недоступно",
-                (
-                    "Роутер не предоставляет поддерживаемый способ "
-                    "создания Wi-Fi сетей."
-                ),
-            )
-            return
-        dialog = WiFiNetworkDialog(
-            capabilities=capabilities,
-            parent=self,
-        )
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        settings = dialog.settings()
-        answer = ask_yes_no(
-            self,
-            "Создать Wi-Fi сеть",
-            (
-                f"Создать сеть «{settings['ssid']}»?\n\n"
-                "Диапазоны: "
-                + (
-                    ", ".join(settings.get("bands") or [])
-                    or "не назначены"
-                )
-            ),
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        monitor.request_create_wifi_network(settings)
-        self.statusBar().showMessage(
-            f"Создание Wi-Fi сети «{settings['ssid']}»..."
-        )
-
-    def open_wifi_network_edit(
-        self,
-        network: object,
-    ) -> None:
-        if not isinstance(network, dict):
-            return
-
-        router_id = self.get_selected_router_id()
-        monitor = (
-            self.router_monitors.get(router_id)
-            if router_id is not None
-            else None
-        )
-
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        interfaces = self._wifi_network_interfaces(network)
-        profile_id = str(
-            network.get("mws_profile_id") or ""
-        ).strip()
-
-        if not interfaces and not profile_id:
-            QMessageBox.warning(
-                self,
-                "Интерфейс не определён",
-                "Роутер не передал интерфейсы этой сети.",
-            )
-            return
-
-        dialog = WiFiNetworkDialog(
-            network=network,
-            capabilities=dict(
-                getattr(
-                    self.wifi_tab,
-                    "capabilities",
-                    {},
-                )
-            ),
-            parent=self,
-        )
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        settings = dialog.settings()
-        old_ssid = str(
-            network.get("ssid")
-            or network.get("name")
-            or "Wi-Fi сеть"
-        )
-        selected_bands = ", ".join(
-            settings.get("bands") or []
-        ) or "не назначены"
-        answer = ask_yes_no(
-            self,
-            "Сохранить Wi-Fi сеть",
-            (
-                f"Сохранить изменения сети «{old_ssid}»?\n\n"
-                f"Новое имя: {settings['ssid']}\n"
-                f"Диапазоны: {selected_bands}"
-            ),
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        monitor.request_update_wifi_network(
-            interfaces,
-            settings,
-        )
-        self.statusBar().showMessage(
-            f"Изменение Wi-Fi сети «{settings['ssid']}»..."
-        )
-
-    def delete_wifi_network(
-        self,
-        network: object,
-    ) -> None:
-        if not isinstance(network, dict):
-            return
-
-        if not bool(network.get("deletable", False)):
-            QMessageBox.information(
-                self,
-                "Удаление недоступно",
-                (
-                    "Основную и гостевую системные сети "
-                    "можно выключить или изменить, но нельзя удалить."
-                ),
-            )
-            return
-
-        router_id = self.get_selected_router_id()
-        monitor = (
-            self.router_monitors.get(router_id)
-            if router_id is not None
-            else None
-        )
-
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        interfaces = self._wifi_network_interfaces(network)
-        profile_id = str(
-            network.get("mws_profile_id") or ""
-        ).strip()
-        if not interfaces and not profile_id:
-            QMessageBox.warning(
-                self,
-                "Удаление недоступно",
-                "Не удалось определить профиль или интерфейсы Wi-Fi сети.",
-            )
-            return
-
-        ssid = str(
-            network.get("ssid")
-            or network.get("name")
-            or "Wi-Fi сеть"
-        )
-        clients = int(
-            network.get("client_count")
-            or len(network.get("clients") or [])
-        )
-        target_text = (
-            f"Интерфейсы: {', '.join(interfaces)}"
-            if interfaces
-            else f"Профиль MWS: {profile_id} (диапазоны не назначены)"
-        )
-        system_warning = (
-            "\n\nЭто основная системная Wi-Fi сеть роутера. "
-            "После её удаления Wi-Fi-доступ может быть потерян."
-            if profile_id == "DEFAULT__"
-            else ""
-        )
-
-        answer = ask_yes_no(
-            self,
-            "Удалить Wi-Fi сеть",
-            (
-                f"Удалить сеть «{ssid}»?\n\n"
-                f"{target_text}\n"
-                f"Подключённых клиентов: {clients}\n\n"
-                "Устройства потеряют соединение. "
-                "Отменить операцию после подтверждения нельзя."
-                + system_warning
-            ),
-            icon=QMessageBox.Icon.Warning,
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        monitor.request_delete_wifi_network(dict(network))
-        self.statusBar().showMessage(
-            f"Удаление Wi-Fi сети «{ssid}»..."
-        )
+    def delete_wifi_network(self, network: object) -> None:
+        return self.wifi_actions_controller.delete_wifi_network(network)
 
     _wifi_network_interfaces = staticmethod(wifi_interfaces)
 
+    def change_wifi_client_access(self, client: object, allowed: bool) -> None:
+        return self.wifi_actions_controller.change_wifi_client_access(client, allowed)
+
+    def wifi_network_action_completed(
+        self, router_id: int, operation: str, success: bool, message: str, details: object
+    ) -> None:
+        return self.wifi_actions_controller.wifi_network_action_completed(
+            router_id, operation, success, message, details
+        )
+
+    def wifi_client_access_completed(
+        self, router_id: int, mac: str, success: bool, message: str, details: object
+    ) -> None:
+        return self.wifi_actions_controller.wifi_client_access_completed(
+            router_id, mac, success, message, details
+        )
+
     def change_network_interfaces_state(
-        self,
-        network_or_interfaces: object,
-        display_name: str,
-        enabled: bool,
+        self, network_or_interfaces: object, display_name: str, enabled: bool
     ) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        monitor = self.router_monitors.get(router_id)
-
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        if isinstance(network_or_interfaces, dict):
-            network = dict(network_or_interfaces)
-            interfaces = self._wifi_network_interfaces(network)
-            profile_id = str(
-                network.get("mws_profile_id") or ""
-            ).strip()
-            legacy_managed = bool(network.get("legacy_managed", False))
-            if not profile_id and not legacy_managed:
-                QMessageBox.warning(
-                    self,
-                    "Профиль MWS не найден",
-                    (
-                        "Роутер не передал логический профиль этой "
-                        "Wi-Fi сети. Управление остановлено, чтобы "
-                        "ползунок Keenetic и точки доступа не разошлись."
-                    ),
-                )
-                return
-
-            if legacy_managed and not interfaces:
-                QMessageBox.warning(
-                    self,
-                    "Диапазон не назначен",
-                    "Сначала назначьте сети диапазон через кнопку «Изменить».",
-                )
-                return
-
-            action = "включить" if enabled else "выключить"
-            details = (
-                (
-                    f"Профиль Keenetic: {profile_id}"
-                    if profile_id
-                    else "Legacy-режим KeeneticOS 4"
-                )
-                + (
-                    f"\nТочки доступа: {', '.join(interfaces)}"
-                    if interfaces
-                    else ""
-                )
-            )
-            answer = ask_yes_no(
-                self,
-                "Включить сеть" if enabled else "Выключить сеть",
-                (
-                    f"{action.capitalize()} «{display_name}»?\n\n"
-                    + details
-                ),
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-
-            monitor.request_set_wifi_network_enabled(
-                network,
-                enabled,
-            )
-            self.statusBar().showMessage(
-                f"Команда MWS отправлена: {action} «{display_name}»"
-            )
-            return
-
-        if isinstance(network_or_interfaces, str):
-            interfaces = [network_or_interfaces]
-        elif isinstance(network_or_interfaces, (list, tuple, set)):
-            interfaces = [
-                str(item).strip()
-                for item in network_or_interfaces
-                if str(item).strip()
-            ]
-        else:
-            interfaces = []
-
-        if not interfaces:
-            QMessageBox.warning(
-                self,
-                "Интерфейс не определён",
-                "Роутер не передал интерфейс для управления.",
-            )
-            return
-
-        if router_id in self.pending_interface_batches:
-            self.statusBar().showMessage(
-                "Предыдущее переключение интерфейса ещё выполняется.",
-                3000,
-            )
-            return
-
-        action = "включить" if enabled else "выключить"
-        answer = ask_yes_no(
-            self,
-            "Включить интерфейс" if enabled else "Выключить интерфейс",
-            (
-                f"{action.capitalize()} «{display_name}»?\n\n"
-                f"Интерфейсы: {', '.join(interfaces)}"
-                + (
-                    "\n\nПриложение проверит административное состояние "
-                    "и отменит изменение при неподтверждённом результате. "
-                    "Порт, через который открыто управление роутером, "
-                    "выключить нельзя."
-                    if not enabled
-                    else ""
-                )
-            ),
+        return self.interface_actions_controller.change_network_interfaces_state(
+            network_or_interfaces, display_name, enabled
         )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        unique_interfaces = list(dict.fromkeys(interfaces))
-        self.pending_interface_batches[router_id] = {
-            "remaining": set(unique_interfaces),
-            "interfaces": list(unique_interfaces),
-            "successes": [],
-            "errors": [],
-            "display_name": display_name,
-            "enabled": enabled,
-        }
-        if hasattr(self, "clients_tab"):
-            self.clients_tab.set_port_action_pending(
-                unique_interfaces,
-                True,
-            )
-
-        for interface_id in unique_interfaces:
-            monitor.request_interface_state(
-                interface_id=interface_id,
-                enabled=enabled,
-            )
-
-        self.statusBar().showMessage(
-            f"Команда отправлена: {action} «{display_name}»"
-        )
-
-    def change_wifi_client_access(
-        self,
-        client: object,
-        allowed: bool,
-    ) -> None:
-        router_id = self.get_selected_router_id()
-        reference = dict(client) if isinstance(client, dict) else {}
-        if router_id is None:
-            return
-
-        monitor = self.router_monitors.get(router_id)
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        if str(reference.get("connection_kind") or "").lower() != "wifi":
-            QMessageBox.warning(
-                self,
-                "Не Wi-Fi клиент",
-                "Это действие доступно только для Wi-Fi клиентов.",
-            )
-            return
-
-        if bool(reference.get("management_client")) and not allowed:
-            QMessageBox.warning(
-                self,
-                "Отключение заблокировано",
-                (
-                    "Этот компьютер используется для управления роутером. "
-                    "Его отключение может прервать доступ к устройству."
-                ),
-            )
-            return
-
-        name = str(
-            reference.get("name")
-            or reference.get("hostname")
-            or reference.get("mac")
-            or "Wi-Fi клиент"
-        ).strip()
-        mac = str(reference.get("mac") or "—").strip()
-        if allowed:
-            title = "Разрешить Wi-Fi доступ"
-            question = (
-                f"Снова разрешить «{name}» подключаться к Wi-Fi?\n\n"
-                f"MAC: {mac}"
-            )
-            status = f"Разрешение Wi-Fi доступа: {name}"
-        else:
-            title = "Отключить Wi-Fi клиента"
-            question = (
-                f"Отключить «{name}» от Wi-Fi?\n\n"
-                f"MAC: {mac}\n\n"
-                "Клиент потеряет соединение и не сможет подключиться "
-                "повторно, пока вы не нажмёте «Разрешить Wi-Fi»."
-            )
-            status = f"Отключение Wi-Fi клиента: {name}"
-
-        answer = ask_yes_no(self, title, question)
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        self.clients_tab.set_wifi_action_pending(True)
-        monitor.request_wifi_client_access(
-            reference,
-            allowed=bool(allowed),
-        )
-        self.statusBar().showMessage(status)
 
     def change_connection_interface_state(
-        self,
-        interface_id: str,
-        interface_name: str,
-        enabled: bool,
+        self, interface_id: str, interface_name: str, enabled: bool
     ) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        monitor = self.router_monitors.get(
-            router_id
+        return self.interface_actions_controller.change_connection_interface_state(
+            interface_id, interface_name, enabled
         )
 
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        action_text = (
-            "включить"
-            if enabled
-            else "выключить"
-        )
-        title_text = (
-            "Включить подключение"
-            if enabled
-            else "Выключить подключение"
-        )
-
-        warning_text = (
-            f"Включить интерфейс "
-            f"«{interface_name}»?"
-            if enabled
-            else (
-                f"Выключить интерфейс "
-                f"«{interface_name}»?\n\n"
-                "Интернет или VPN через него "
-                "перестанет работать."
-            )
-        )
-
-        message_box = QMessageBox(self)
-        message_box.setWindowTitle(title_text)
-        message_box.setText(warning_text)
-        message_box.setIcon(
-            QMessageBox.Icon.Question
-        )
-        message_box.setStandardButtons(
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No
-        )
-        message_box.setDefaultButton(
-            QMessageBox.StandardButton.No
-        )
-
-        yes_button = message_box.button(
-            QMessageBox.StandardButton.Yes
-        )
-        no_button = message_box.button(
-            QMessageBox.StandardButton.No
-        )
-
-        if yes_button is not None:
-            yes_button.setText("Да")
-
-        if no_button is not None:
-            no_button.setText("Нет")
-
-        answer = message_box.exec()
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        monitor.request_interface_state(
-            interface_id=interface_id,
-            enabled=enabled,
-        )
-
-        self.statusBar().showMessage(
-            f"Попытка {action_text} "
-            f"«{interface_name}»..."
+    def interface_action_completed(
+        self, router_id: int, interface_id: str, success: bool, message: str
+    ) -> None:
+        return self.interface_actions_controller.interface_action_completed(
+            router_id, interface_id, success, message
         )
 
     @staticmethod
@@ -3622,9 +1199,7 @@ class MainWindow(QMainWindow):
         if not isinstance(creation_options, dict):
             return {}
 
-        cable_options = creation_options.get(
-            "ethernet.cable"
-        )
+        cable_options = creation_options.get("ethernet.cable")
 
         if not isinstance(cable_options, dict):
             cable_options = creation_options.get(
@@ -3632,53 +1207,10 @@ class MainWindow(QMainWindow):
                 {},
             )
 
-        return (
-            dict(cable_options)
-            if isinstance(cable_options, dict)
-            else {}
-        )
+        return dict(cable_options) if isinstance(cable_options, dict) else {}
 
-    def update_active_cable_dialog(
-        self,
-        router_id: int,
-        result: object,
-    ) -> None:
-        dialog = self.active_cable_dialogs.get(
-            int(router_id)
-        )
-
-        if dialog is None:
-            return
-
-        cable_options = self.cable_creation_options_from_result(
-            result
-        )
-        ports = cable_options.get("ports")
-
-        if not isinstance(ports, list):
-            ports = []
-
-        try:
-            priority_count = int(
-                cable_options.get(
-                    "existing_priority_count",
-                    len(
-                        getattr(
-                            result,
-                            "internet_connections",
-                            None,
-                        )
-                        or []
-                    ),
-                )
-            )
-        except (TypeError, ValueError):
-            priority_count = 0
-
-        dialog.update_available_ports(
-            ports,
-            existing_priority_count=priority_count,
-        )
+    def update_active_cable_dialog(self, router_id: int, result: object) -> None:
+        return self.interface_actions_controller.update_active_cable_dialog(router_id, result)
 
     @staticmethod
     def wireless_isp_creation_options_from_result(
@@ -3699,73 +1231,16 @@ class MainWindow(QMainWindow):
         )
         return dict(options) if isinstance(options, dict) else {}
 
-    def update_active_wireless_isp_dialog(
-        self,
-        router_id: int,
-        result: object,
-    ) -> None:
-        dialog = self.active_wireless_isp_dialogs.get(
-            int(router_id)
-        )
-
-        if dialog is None:
-            return
-
-        options = self.wireless_isp_creation_options_from_result(
-            result
-        )
-        bands = options.get("bands")
-
-        if not isinstance(bands, list):
-            bands = []
-
-        try:
-            priority_count = int(
-                options.get(
-                    "existing_priority_count",
-                    len(
-                        getattr(
-                            result,
-                            "internet_connections",
-                            None,
-                        )
-                        or []
-                    ),
-                )
-            )
-        except (TypeError, ValueError):
-            priority_count = 0
-
-        dialog.update_available_bands(
-            bands,
-            existing_priority_count=priority_count,
+    def update_active_wireless_isp_dialog(self, router_id: int, result: object) -> None:
+        return self.interface_actions_controller.update_active_wireless_isp_dialog(
+            router_id, result
         )
 
     def wireless_scan_completed(
-        self,
-        router_id: int,
-        band: str,
-        success: bool,
-        message: str,
-        networks: object,
+        self, router_id: int, band: str, success: bool, message: str, networks: object
     ) -> None:
-        dialog = self.active_wireless_isp_dialogs.get(
-            int(router_id)
-        )
-
-        if dialog is None:
-            return
-
-        normalized_networks = (
-            [dict(item) for item in networks if isinstance(item, dict)]
-            if isinstance(networks, list)
-            else []
-        )
-        dialog.update_scan_results(
-            band=str(band),
-            success=bool(success),
-            message=str(message or ""),
-            networks=normalized_networks,
+        return self.interface_actions_controller.wireless_scan_completed(
+            router_id, band, success, message, networks
         )
 
     def open_connection_creation(
@@ -3779,90 +1254,10 @@ class MainWindow(QMainWindow):
         )
 
     def connection_creation_completed(
-        self,
-        router_id: int,
-        connection_type: str,
-        success: bool,
-        message: str,
-        details: object,
+        self, router_id: int, connection_type: str, success: bool, message: str, details: object
     ) -> None:
-        del connection_type
-
-        if (
-            router_id
-            == self.get_selected_router_id()
-        ):
-            self.internet_tab.create_connection_button.setEnabled(
-                True
-            )
-
-        if (
-            router_id
-            != self.get_selected_router_id()
-        ):
-            return
-
-        details_dict = (
-            dict(details)
-            if isinstance(details, dict)
-            else {}
-        )
-
-        if success:
-            interface_id = str(
-                details_dict.get(
-                    "interface_id"
-                )
-                or ""
-            )
-            extra = (
-                f"\n\nИнтерфейс: {interface_id}"
-                if interface_id
-                else ""
-            )
-            QMessageBox.information(
-                self,
-                "Подключение создано",
-                message + extra,
-            )
-            self.statusBar().showMessage(
-                message,
-                7000,
-            )
-            return
-
-        rollback_success = details_dict.get(
-            "rollback_success"
-        )
-        rollback_text = ""
-
-        if (
-            rollback_success is True
-            and "исходная конфигурация"
-            not in message.lower()
-            and not details_dict.get(
-                "preflight_rejected"
-            )
-        ):
-            rollback_text = (
-                "\n\nИсходная конфигурация порта "
-                "восстановлена."
-            )
-        elif rollback_success is False:
-            rollback_text = (
-                "\n\nАвтоматический откат завершился "
-                "с ошибкой. Не отключайте питание роутера "
-                "и проверьте назначение порта в веб-интерфейсе."
-            )
-
-        QMessageBox.warning(
-            self,
-            "Подключение не создано",
-            message + rollback_text,
-        )
-        self.statusBar().showMessage(
-            "Создание подключения завершилось ошибкой",
-            7000,
+        return self.interface_actions_controller.connection_creation_completed(
+            router_id, connection_type, success, message, details
         )
 
     def change_cable_connection_protocol(
@@ -3878,47 +1273,10 @@ class MainWindow(QMainWindow):
         )
 
     def connection_protocol_change_completed(
-        self,
-        router_id: int,
-        interface_id: str,
-        success: bool,
-        message: str,
-        details: object,
+        self, router_id: int, interface_id: str, success: bool, message: str, details: object
     ) -> None:
-        details_dict = (
-            dict(details)
-            if isinstance(details, dict)
-            else {}
-        )
-
-        if router_id == self.get_selected_router_id():
-            self.internet_tab.finish_protocol_change(
-                interface_id
-            )
-        else:
-            return
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Тип подключения изменён",
-                message,
-            )
-            self.statusBar().showMessage(
-                "Тип проводного подключения изменён",
-                7000,
-            )
-            return
-
-        title = (
-            "Тип изменён частично"
-            if details_dict.get("partial_success")
-            else "Тип подключения не изменён"
-        )
-        QMessageBox.warning(self, title, message)
-        self.statusBar().showMessage(
-            "Смена типа подключения завершилась ошибкой",
-            7000,
+        return self.interface_actions_controller.connection_protocol_change_completed(
+            router_id, interface_id, success, message, details
         )
 
     def delete_internet_connection(
@@ -3934,46 +1292,11 @@ class MainWindow(QMainWindow):
         )
 
     def connection_delete_completed(
-        self,
-        router_id: int,
-        interface_id: str,
-        success: bool,
-        message: str,
-        details: object,
+        self, router_id: int, interface_id: str, success: bool, message: str, details: object
     ) -> None:
-        del details
-
-        if (
-            router_id == self.get_selected_router_id()
-            and hasattr(self, "internet_tab")
-        ):
-            self.internet_tab.finish_connection_delete(
-                interface_id
-            )
-
-        if router_id != self.get_selected_router_id():
-            return
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Подключение удалено",
-                message,
-            )
-            self.statusBar().showMessage(
-                "Интернет-подключение удалено",
-                7000,
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "Подключение не удалено",
-                message,
-            )
-            self.statusBar().showMessage(
-                "Удаление подключения завершилось ошибкой",
-                7000,
-            )
+        return self.interface_actions_controller.connection_delete_completed(
+            router_id, interface_id, success, message, details
+        )
 
     def change_connection_interface_settings(
         self,
@@ -3988,1346 +1311,49 @@ class MainWindow(QMainWindow):
         )
 
     def interface_settings_completed(
-        self,
-        router_id: int,
-        interface_id: str,
-        success: bool,
-        message: str,
+        self, router_id: int, interface_id: str, success: bool, message: str
     ) -> None:
-        del interface_id
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Параметры сохранены",
-                message,
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "Параметры не сохранены",
-                message,
-            )
-
-    def reconnect_connection_interface(
-        self,
-        interface_id: str,
-        interface_name: str,
-    ) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        monitor = self.router_monitors.get(
-            router_id
+        return self.interface_actions_controller.interface_settings_completed(
+            router_id, interface_id, success, message
         )
 
-        if monitor is None:
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        message_box = QMessageBox(self)
-        message_box.setWindowTitle(
-            "Переподключить подключение"
-        )
-        message_box.setText(
-            (
-                f"Переподключить интерфейс "
-                f"«{interface_name}»?\n\n"
-                "Соединение кратковременно прервётся."
-            )
-        )
-        message_box.setIcon(
-            QMessageBox.Icon.Question
-        )
-        message_box.setStandardButtons(
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No
-        )
-        message_box.setDefaultButton(
-            QMessageBox.StandardButton.No
-        )
-
-        yes_button = message_box.button(
-            QMessageBox.StandardButton.Yes
-        )
-        no_button = message_box.button(
-            QMessageBox.StandardButton.No
-        )
-
-        if yes_button is not None:
-            yes_button.setText("Да")
-
-        if no_button is not None:
-            no_button.setText("Нет")
-
-        answer = message_box.exec()
-
-        if answer != QMessageBox.StandardButton.Yes:
-            if hasattr(
-                self,
-                "internet_tab",
-            ):
-                self.internet_tab.finish_interface_reconnect(
-                    interface_id
-                )
-
-            monitor.request_refresh()
-            return
-
-        monitor.request_interface_reconnect(
-            interface_id
-        )
-
-        self.statusBar().showMessage(
-            f"Переподключение «{interface_name}»..."
+    def reconnect_connection_interface(self, interface_id: str, interface_name: str) -> None:
+        return self.interface_actions_controller.reconnect_connection_interface(
+            interface_id, interface_name
         )
 
     def interface_reconnect_completed(
-        self,
-        router_id: int,
-        interface_id: str,
-        success: bool,
-        message: str,
+        self, router_id: int, interface_id: str, success: bool, message: str
     ) -> None:
-        if (
-            router_id
-            == self.get_selected_router_id()
-            and hasattr(
-                self,
-                "internet_tab",
-            )
-        ):
-            self.internet_tab.finish_interface_reconnect(
-                interface_id
-            )
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Готово",
-                message,
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "Переподключение не выполнено",
-                message,
-            )
-
-    def interface_action_completed(
-        self,
-        router_id: int,
-        interface_id: str,
-        success: bool,
-        message: str,
-    ) -> None:
-        batch = self.pending_interface_batches.get(
-            router_id
+        return self.interface_actions_controller.interface_reconnect_completed(
+            router_id, interface_id, success, message
         )
 
-        if batch is not None:
-            remaining = batch.get("remaining")
-
-            if (
-                isinstance(remaining, set)
-                and interface_id in remaining
-            ):
-                remaining.discard(interface_id)
-
-                result_item = (
-                    f"{interface_id}: {message}"
-                )
-
-                target_list = (
-                    batch.get("successes")
-                    if success
-                    else batch.get("errors")
-                )
-
-                if isinstance(target_list, list):
-                    target_list.append(result_item)
-
-                if remaining:
-                    return
-
-                self.pending_interface_batches.pop(
-                    router_id,
-                    None,
-                )
-                if (
-                    router_id == self.get_selected_router_id()
-                    and hasattr(self, "clients_tab")
-                ):
-                    self.clients_tab.set_port_action_pending(
-                        list(batch.get("interfaces") or [interface_id]),
-                        False,
-                    )
-
-                if router_id != self.get_selected_router_id():
-                    return
-
-                errors = batch.get("errors")
-                display_name = str(
-                    batch.get("display_name")
-                    or "интерфейс"
-                )
-                enabled = bool(
-                    batch.get("enabled")
-                )
-
-                if isinstance(errors, list) and errors:
-                    QMessageBox.warning(
-                        self,
-                        "Команда выполнена не полностью",
-                        (
-                            f"Не удалось полностью "
-                            f"{'включить' if enabled else 'выключить'} "
-                            f"«{display_name}».\n\n"
-                            + "\n".join(errors)
-                        ),
-                    )
-                else:
-                    QMessageBox.information(
-                        self,
-                        "Готово",
-                        (
-                            f"Операция завершена: «{display_name}» — "
-                            f"интерфейс {'включён' if enabled else 'выключен'}."
-                        ),
-                    )
-
-                if hasattr(self, "journal_tab"):
-                    self.journal_tab.mark_stale()
-                    if (
-                        self.tabs.currentIndex()
-                        == self.journal_tab_index
-                    ):
-                        self.refresh_system_log(
-                            self.journal_tab.requested_limit()
-                        )
-
-                return
-
-        # Обычная операция над одним WAN/VPN/портом.
-        if success:
-            QMessageBox.information(
-                self,
-                "Готово",
-                message,
-            )
-
-        else:
-            QMessageBox.warning(
-                self,
-                "Команда не выполнена",
-                message,
-            )
-
-    def clear_wifi_network_cards(self) -> None:
-        cards = getattr(
-            self,
-            "wifi_network_cards",
-            {},
-        )
-
-        for card in cards.values():
-            self.wifi_networks_layout.removeWidget(
-                card
-            )
-            card.hide()
-            card.deleteLater()
-
-        self.wifi_network_cards = {}
-
-        wrapper = getattr(
-            self,
-            "wifi_network_empty_wrapper",
-            None,
-        )
-
-        if wrapper is not None:
-            self.wifi_networks_layout.removeWidget(
-                wrapper
-            )
-            wrapper.deleteLater()
-            self.wifi_network_empty_wrapper = None
-            self.wifi_network_empty_label = None
-
-    def clear_port_cards(self) -> None:
-        cards = getattr(
-            self,
-            "port_cards",
-            {},
-        )
-
-        for card in cards.values():
-            self.ports_layout.removeWidget(card)
-            card.hide()
-            card.deleteLater()
-
-        self.port_cards = {}
-
-    def open_usb_smb_manager(
-        self,
-        device: dict,
-    ) -> None:
-        router_id = self.get_selected_router_id()
-
-        if router_id is None:
-            return
-
-        router = self.database.get_router(
-            router_id
-        )
-
-        if not router:
-            QMessageBox.warning(
-                self,
-                "Роутер не найден",
-                "Не удалось получить параметры роутера.",
-            )
-            return
-
-        local_ip = str(
-            router.get("local_ip")
-            or ""
-        ).strip()
-
-        if not local_ip:
-            QMessageBox.warning(
-                self,
-                "Нет локального адреса",
-                (
-                    "Для SMB-доступа у роутера должен быть "
-                    "указан локальный IP-адрес."
-                ),
-            )
-            return
-
-        dialog = self.smb_file_managers.get(
-            router_id
-        )
-
-        if dialog is None:
-            dialog = SmbFileManagerDialog(
-                router_id=router_id,
-                host=local_ip,
-                device=device,
-                parent=self,
-            )
-            dialog.finished.connect(
-                lambda _result, rid=router_id:
-                self.smb_file_managers.pop(
-                    rid,
-                    None,
-                )
-            )
-            self.smb_file_managers[
-                router_id
-            ] = dialog
-
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
-
-    def show_ports(
-        self,
-        ports: list[dict] | None,
-    ) -> None:
-        """
-        Отображает уже подготовленный PortEngine список портов.
-
-        Повторная дедупликация в UI намеренно не выполняется:
-        PortEngine является единственным источником нормализации.
-        """
-        if not hasattr(self, "port_cards"):
-            self.port_cards = {}
-
-        self.port_overview.set_ports(
-            ports
-        )
-
-        incoming: dict[str, dict] = {}
-
-        for index, port in enumerate(
-            ports or []
-        ):
-            interface_id = str(
-                port.get("interface_id")
-                or ""
-            ).strip()
-            port_id = str(
-                port.get("id")
-                or ""
-            ).strip()
-            kind = str(
-                port.get("kind")
-                or "ethernet"
-            ).strip().lower()
-
-            # PortEngine уже возвращает стабильный физический ID.
-            key = (
-                f"{kind}:"
-                f"{interface_id or port_id or index}"
-            ).lower()
-
-            # Дополнительная страховка от точного повторения ключа.
-            # Никакие методы PortEngine здесь не вызываются.
-            if key in incoming:
-                current = incoming[key]
-                merged = dict(current)
-
-                merged["connected"] = bool(
-                    current.get("connected")
-                    or port.get("connected")
-                )
-                merged["enabled"] = bool(
-                    current.get("enabled", True)
-                    and port.get("enabled", True)
-                )
-
-                for field, value in port.items():
-                    existing = merged.get(field)
-
-                    if (
-                        existing in (None, "", "-", "—")
-                        and value
-                        not in (None, "", "-", "—")
-                    ):
-                        merged[field] = value
-
-                incoming[key] = merged
-            else:
-                incoming[key] = dict(port)
-
-        for key in list(self.port_cards):
-            if key in incoming:
-                continue
-
-            card = self.port_cards.pop(key)
-            self.ports_layout.removeWidget(card)
-            card.hide()
-            card.deleteLater()
-
-        ordered_keys = list(incoming.keys())
-
-        for index, key in enumerate(
-            ordered_keys
-        ):
-            port = incoming[key]
-            card = self.port_cards.get(key)
-
-            if card is None:
-                card = PortCard(
-                    port,
-                    self.ports_container,
-                )
-                card.usb_open_requested.connect(
-                    self.open_usb_smb_manager
-                )
-                self.port_cards[key] = card
-                self.ports_layout.addWidget(card)
-            else:
-                card.update_port(port)
-
-            if (
-                self.ports_layout.indexOf(card)
-                != index
-            ):
-                self.ports_layout.insertWidget(
-                    index,
-                    card,
-                )
-
-        self.ports_layout.activate()
-        self.ports_container.updateGeometry()
-
-    def show_wifi_networks(
-        self,
-        networks: list[dict] | None,
-    ) -> None:
-        """
-        Обновляет существующие карточки без удаления и
-        повторного создания при каждом цикле мониторинга.
-        """
-        temporary_wrapper = getattr(
-            self,
-            "wifi_network_empty_wrapper",
-            None,
-        )
-
-        if temporary_wrapper is not None:
-            self.wifi_networks_layout.removeWidget(
-                temporary_wrapper
-            )
-            temporary_wrapper.deleteLater()
-            self.wifi_network_empty_wrapper = None
-            self.wifi_network_empty_label = None
-
-        if not hasattr(
-            self,
-            "wifi_network_cards",
-        ):
-            self.wifi_network_cards = {}
-
-        networks = networks or []
-
-        incoming = {
-            WifiNetworkCard.make_network_key(
-                network
-            ): network
-            for network in networks
-        }
-
-        # Удаляем только сети, реально исчезнувшие из данных.
-        for key in list(
-            self.wifi_network_cards
-        ):
-            if key in incoming:
-                continue
-
-            card = self.wifi_network_cards.pop(
-                key
-            )
-            self.wifi_networks_layout.removeWidget(
-                card
-            )
-            card.hide()
-            card.deleteLater()
-
-        ordered_cards = []
-
-        for network in networks:
-            key = WifiNetworkCard.make_network_key(
-                network
-            )
-            card = self.wifi_network_cards.get(
-                key
-            )
-
-            if card is None:
-                card = WifiNetworkCard(
-                    network,
-                    self.wifi_networks_container,
-                )
-                card.state_change_requested.connect(
-                    self.change_network_interfaces_state
-                )
-                card.delete_requested.connect(
-                    self.delete_wifi_network
-                )
-                self.wifi_network_cards[key] = card
-                self.wifi_networks_layout.addWidget(
-                    card
-                )
-            else:
-                card.update_network(
-                    network
-                )
-
-            ordered_cards.append(card)
-
-        # Меняем порядок без уничтожения карточек.
-        for index, card in enumerate(
-            ordered_cards
-        ):
-            self.wifi_networks_layout.insertWidget(
-                index,
-                card,
-            )
-
-        empty = getattr(
-            self,
-            "wifi_network_empty_label",
-            None,
-        )
-
-        if empty is not None:
-            empty.hide()
-
-    def show_internet_connections(
-        self,
-        connections: list[dict] | None,
-    ) -> None:
-        """Обновляет карточки без уничтожения на каждом цикле."""
-        router_id = self.get_selected_router_id()
-        normalized = list(connections or [])
-
-        if router_id is None:
-            normalized = []
-
-        incoming_ids: list[str] = []
-        incoming: dict[str, dict] = {}
-
-        for index, raw_connection in enumerate(
-            normalized
-        ):
-            connection = dict(raw_connection)
-            interface_id = str(
-                connection.get("interface_id")
-                or connection.get("name")
-                or f"connection-{index}"
-            ).strip()
-            connection["_router_id"] = router_id
-            incoming_ids.append(interface_id)
-            incoming[interface_id] = connection
-
-        for interface_id in list(
-            self.internet_connection_cards
-        ):
-            if interface_id in incoming:
-                continue
-            card = self.internet_connection_cards.pop(
-                interface_id
-            )
-            old_router_id = card.connection.get("_router_id")
-            if old_router_id is not None:
-                self.traffic_history.pop(
-                    (int(old_router_id), interface_id),
-                    None,
-                )
-            self.internet_connections_layout.removeWidget(
-                card
-            )
-            card.hide()
-            card.deleteLater()
-
-        if not incoming_ids:
-            self.show_empty_internet_state(
-                "Нет подключений"
-            )
-            self.internet_connections_container.updateGeometry()
-            return
-
-        if self.internet_connection_empty_label is not None:
-            self.internet_connection_empty_label.hide()
-
-        ordered_cards: list[ConnectionCard] = []
-
-        for interface_id in incoming_ids:
-            connection = incoming[interface_id]
-            history = self.connection_history(
-                router_id=int(router_id),
-                interface_id=interface_id,
-            )
-            try:
-                sample_time = float(
-                    connection.get("traffic_sample_time")
-                )
-            except (TypeError, ValueError):
-                sample_time = monotonic()
-            if not math.isfinite(sample_time):
-                sample_time = monotonic()
-
-            # Один и тот же кэшированный результат может повторно
-            # отобразиться при смене вкладки или роутера. Такая
-            # перерисовка не является новым измерением.
-            if history["last_sample_time"] != sample_time:
-                history["rx"].append(
-                    self.normalized_traffic_speed(
-                        connection.get("rxspeed")
-                    )
-                )
-                history["tx"].append(
-                    self.normalized_traffic_speed(
-                        connection.get("txspeed")
-                    )
-                )
-                history["time"].append(sample_time)
-                history["last_sample_time"] = sample_time
-
-            card = self.internet_connection_cards.get(
-                interface_id
-            )
-
-            if card is None:
-                card = ConnectionCard(
-                    connection=connection,
-                    rx_history=history["rx"],
-                    tx_history=history["tx"],
-                    sample_times=history["time"],
-                    parent=self.internet_connections_container,
-                )
-                card.state_change_requested.connect(
-                    self.change_connection_interface_state
-                )
-                self.internet_connection_cards[
-                    interface_id
-                ] = card
-            else:
-                card.update_connection(
-                    connection=connection,
-                    rx_history=history["rx"],
-                    tx_history=history["tx"],
-                    sample_times=history["time"],
-                )
-
-            ordered_cards.append(card)
-
-        for index, card in enumerate(ordered_cards):
-            self.internet_connections_layout.insertWidget(
-                index,
-                card,
-            )
-
-        self.internet_connections_layout.activate()
-        self.internet_connections_container.updateGeometry()
-
-    @staticmethod
-    def normalized_traffic_speed(value: object) -> float:
-        return TrafficService.normalize_rate(value)
-
-    def clear_router_traffic_history(self, router_id: int) -> None:
-        for key in tuple(self.traffic_history):
-            if key[0] == router_id:
-                self.traffic_history.pop(key, None)
-
-    def show_connection_result(
-        self,
-        result,
-    ) -> None:
-        self.set_router_content_connected(True)
-
-        self.status_label.setText("● Сессия открыта")
-        self.set_router_monitor_ui_state("connected")
-
-        connected_url = (
-            result.connected_url
-            or "неизвестно"
-        )
-        connection_type = (
-            result.connection_type
-            or "неизвестно"
-        )
-
-        connection_method = (
-            self._format_connection_method(
-                connection_type
-            )
-        )
-
-        self.connected_address_label.setText(
-            "Фактический адрес: "
-            f"{connected_url}\n"
-            "Подключение: "
-            f"{connection_method}"
-        )
-        self.model_label.setText(
-            f"{result.model or 'Не определено'}"
-        )
-        self.version_label.setText(
-            "KeeneticOS: "
-            f"{result.version or 'Не определена'}"
-        )
-        self.update_settings_router_profile(result)
-        self.uptime_label.setText(
-            "Время работы: "
-            f"{result.uptime or 'Не определено'}"
-        )
-        cpu_text = (
-            result.cpu_load
-            or "Не определено"
-        )
-        cpu_value = self.percentage_value(
-            result.cpu_load
-        )
-
-        self.cpu_metric.set_metric(
-            cpu_text,
-            cpu_value,
-        )
-
-        ram_text = (
-            result.ram_usage
-            or "Не определено"
-        )
-        ram_value = self.percentage_value(
-            result.ram_usage
-        )
-
-        self.ram_metric.set_metric(
-            ram_text,
-            ram_value,
-        )
-
-        self.show_internet_connections(
-            result.internet_connections
-        )
-
-        if hasattr(self, "internet_tab"):
-            self.internet_tab.set_router(
-                self.get_selected_router_id()
-            )
-            self.internet_tab.set_connections(
-                result.internet_connections
-            )
-
-        self.show_wifi_networks(
-            result.wifi_networks
-        )
-
-        rescue_context = RescueModeService.inspect(
-            result.internet_connections,
-            result.wifi_networks,
-        )
-        rescue_feature_state = self.compatibility_feature_state(
-            result,
-            "rescue_mode",
-        )
-        rescue_visible = rescue_feature_state != "unavailable"
-        self.rescue_mode_switch.setVisible(rescue_visible)
-        if not rescue_visible:
-            self.rescue_mode_switch.clear()
-        pending_rescue_mode = self.pending_rescue_modes.get(
-            int(self.get_selected_router_id() or 0)
-        )
-        if rescue_visible:
-            if pending_rescue_mode:
-                self.rescue_mode_switch.set_busy(
-                    pending_rescue_mode
-                )
-            else:
-                self.rescue_mode_switch.set_context(rescue_context)
-
-        if hasattr(self, "wifi_tab"):
-            self.wifi_tab.set_router(
-                self.get_selected_router_id()
-            )
-            self.wifi_tab.set_capabilities(
-                getattr(
-                    result,
-                    "wifi_capabilities",
-                    None,
-                )
-            )
-            self.wifi_tab.set_networks(
-                result.wifi_networks
-            )
-
-        if hasattr(self, "clients_tab"):
-            self.clients_tab.set_router(
-                self.get_selected_router_id()
-            )
-            client_inventory = getattr(result, "clients", None)
-            if client_inventory is None:
-                self.clients_tab.set_networks(
-                    result.wifi_networks
-                )
-            else:
-                self.clients_tab.set_clients(
-                    client_inventory
-                )
-            self.clients_tab.set_ports(
-                result.ports
-            )
-
-        if hasattr(self, "journal_tab"):
-            self.journal_tab.set_router(
-                self.get_selected_router_id()
-            )
-            current_index = self.tabs.currentIndex()
-            if (
-                0 <= current_index < len(self.tab_titles)
-                and self.tab_titles[current_index] == "Журнал"
-            ):
-                self.load_current_journal_if_needed()
-
-        self.show_ports(
-            result.ports
-        )
-
-    @staticmethod
-    def compatibility_feature_state(
-        result: object,
-        feature_key: str,
-    ) -> str:
-        profile = getattr(result, "compatibility_profile", None)
-        if not isinstance(profile, dict):
-            return "unknown"
-        for feature in profile.get("features") or []:
-            if not isinstance(feature, dict):
-                continue
-            if str(feature.get("key") or "") == str(feature_key):
-                return str(feature.get("state") or "unknown")
-        return "unknown"
-
-
-    def change_rescue_mode(
-        self,
-        mode: str,
-    ) -> None:
-        router_id = self.get_selected_router_id()
-        if router_id is None:
-            return
-
-        result = self.connection_results.get(router_id)
-        monitor = self.router_monitors.get(router_id)
-        if (
-            result is None
-            or not getattr(result, "success", False)
-            or monitor is None
-        ):
-            QMessageBox.warning(
-                self,
-                "Режим работы",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        context = RescueModeService.inspect(
-            getattr(result, "internet_connections", None),
-            getattr(result, "wifi_networks", None),
-        )
-        if not context.available:
-            self.rescue_mode_switch.set_context(context)
-            QMessageBox.warning(
-                self,
-                "Режим работы",
-                context.message,
-            )
-            return
-
-        requested_mode = str(mode or "").strip().lower()
-        if requested_mode not in {
-            RESCUER_MODE,
-            RESCUED_MODE,
-            MIXED_MODE,
-        }:
-            return
-
-        if router_id in self.pending_rescue_modes:
-            self.statusBar().showMessage(
-                "Переключение режима уже выполняется.",
-                3000,
-            )
-            return
-
-        if context.mode == requested_mode:
-            self.rescue_mode_switch.set_context(context)
-            self.statusBar().showMessage(
-                context.message,
-                3000,
-            )
-            return
-
-        self.pending_rescue_modes[router_id] = requested_mode
-        self.rescue_mode_switch.set_busy(requested_mode)
-        try:
-            monitor.request_rescue_mode(
-                requested_mode,
-                context.payload(),
-            )
-        except Exception as error:
-            self.pending_rescue_modes.pop(router_id, None)
-            self.rescue_mode_switch.set_context(context)
-            QMessageBox.warning(
-                self,
-                "Переключение режима",
-                f"Не удалось поставить команду в очередь: {error}",
-            )
-            return
-        title = {
-            RESCUER_MODE: "Спасатель",
-            RESCUED_MODE: "Спасаемый",
-            MIXED_MODE: "Смешанный",
-        }[requested_mode]
-        self.statusBar().showMessage(
-            f"Включение режима «{title}»..."
-        )
-
-    def rescue_mode_action_completed(
-        self,
-        router_id: int,
-        mode: str,
-        success: bool,
-        message: str,
-        details: object,
-    ) -> None:
-        requested_mode = str(mode or "").strip().lower()
-        pending_mode = self.pending_rescue_modes.get(int(router_id))
-        if requested_mode not in {
-            RESCUER_MODE,
-            RESCUED_MODE,
-            MIXED_MODE,
-        }:
-            requested_mode = str(pending_mode or "")
-
-        handoff_pending = bool(
-            success
-            and isinstance(details, dict)
-            and details.get("handoff_pending")
-        )
-        if router_id != self.get_selected_router_id():
-            if handoff_pending:
-                self.pending_rescue_handoffs.add(int(router_id))
-            else:
-                self.pending_rescue_handoffs.discard(int(router_id))
-                self.pending_rescue_modes.pop(int(router_id), None)
-            return
-
-        if handoff_pending:
-            self.pending_rescue_handoffs.add(int(router_id))
-            self.rescue_mode_switch.set_busy(requested_mode)
-            self.set_router_monitor_ui_state("handoff")
-            self.status_label.setText("● Переподключение")
-            self.statusBar().showMessage(message)
-            return
-
-        self.pending_rescue_handoffs.discard(int(router_id))
-        self.pending_rescue_modes.pop(int(router_id), None)
-
-        result = self.connection_results.get(router_id)
-        context = (
-            RescueModeService.inspect(
-                getattr(result, "internet_connections", None),
-                getattr(result, "wifi_networks", None),
-            )
-            if result is not None
-            else None
-        )
-
-        if success:
-            if context is not None:
-                self.rescue_mode_switch.set_context(
-                    RescueModeService.with_confirmed_mode(
-                        context,
-                        requested_mode,
-                    )
-                )
-            else:
-                self.rescue_mode_switch.clear()
-            self.statusBar().showMessage(
-                message,
-                5000,
-            )
-            return
-
-        # До поступления немедленного свежего снимка возвращаем
-        # переключатель к последнему подтверждённому состоянию.
-        if context is not None:
-            self.rescue_mode_switch.set_context(context)
-        else:
-            self.rescue_mode_switch.clear()
-
-        QMessageBox.warning(
-            self,
-            "Переключение режима",
-            message,
-        )
-
-    def resolve_pending_rescue_mode(
-        self,
-        router_id: int,
-        result: object,
-    ) -> None:
-        normalized_router_id = int(router_id)
-        if normalized_router_id not in self.pending_rescue_handoffs:
-            return
-        self.pending_rescue_handoffs.discard(normalized_router_id)
-        requested_mode = self.pending_rescue_modes.pop(
-            normalized_router_id,
-            None,
-        )
-        if requested_mode is None or router_id != self.get_selected_router_id():
-            return
-        context = RescueModeService.inspect(
-            getattr(result, "internet_connections", None),
-            getattr(result, "wifi_networks", None),
-        )
-        self.rescue_mode_switch.set_context(context)
-        if context.mode == requested_mode:
-            self.statusBar().showMessage(
-                "Переподключение выполнено, выбранный режим подтверждён.",
-                5000,
-            )
-        else:
-            self.statusBar().showMessage(
-                "Связь восстановлена, но состояние режима требует проверки.",
-                8000,
-            )
-
-    def cancel_pending_rescue_mode(self, router_id: int) -> None:
-        self.pending_rescue_handoffs.discard(int(router_id))
-        pending = self.pending_rescue_modes.pop(int(router_id), None)
-        if pending is not None and router_id == self.get_selected_router_id():
-            self.statusBar().showMessage(
-                "Не удалось подтвердить режим после переподключения.",
-                8000,
-            )
-
-    def wifi_network_action_completed(
-        self,
-        router_id: int,
-        operation: str,
-        success: bool,
-        message: str,
-        details: object,
-    ) -> None:
-        if router_id != self.get_selected_router_id():
-            return
-
-        # Request an immediate fresh snapshot after every Wi-Fi action.
-        # The normal two-second poll can otherwise leave the card in the
-        # pre-action state while the modal result message is open.
-        monitor = self.router_monitors.get(router_id)
-        if monitor is not None:
-            monitor.request_refresh()
-
-        title = {
-            "create": "Создание Wi-Fi сети",
-            "update": "Изменение Wi-Fi сети",
-            "state": "Состояние Wi-Fi сети",
-            "delete": "Удаление Wi-Fi сети",
-        }.get(operation, "Wi-Fi")
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Готово",
-                message,
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                title,
-                message,
-            )
-
-    def wifi_client_access_completed(
-        self,
-        router_id: int,
-        mac: str,
-        success: bool,
-        message: str,
-        details: object,
-    ) -> None:
-        del mac, details
-        if router_id != self.get_selected_router_id():
-            return
-
-        self.clients_tab.set_wifi_action_pending(False)
-        monitor = self.router_monitors.get(router_id)
-        if monitor is not None:
-            monitor.request_refresh()
-
-        if success:
-            QMessageBox.information(
-                self,
-                "Готово",
-                message,
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "Доступ Wi-Fi клиента",
-                message,
-            )
-
-    def internet_priorities_changed(
-        self,
-        priorities: dict,
-    ) -> None:
-        router_id = self.get_selected_router_id()
-
-        _priority_trace(
-            router_id,
-            f"2. MainWindow received: {priorities}",
-        )
-
-        if router_id is None:
-            self.internet_tab.rollback_priorities()
-            return
-
-        monitor = self.router_monitors.get(
-            router_id
-        )
-
-        if monitor is None:
-            self.internet_tab.rollback_priorities()
-            QMessageBox.warning(
-                self,
-                "Роутер не подключён",
-                "Сначала подключитесь к роутеру.",
-            )
-            return
-
-        _priority_trace(
-            router_id,
-            (
-                f"3. MainWindow queue router={router_id}: "
-                f"{priorities}"
-            ),
-        )
-        monitor.request_internet_priorities(
-            priorities
-        )
-
-        self.statusBar().showMessage(
-            "Изменение приоритетов... "
-            f"Диагностика: priority_debug_router_{router_id}.log"
-        )
+    def internet_priorities_changed(self, priorities: dict) -> None:
+        return self.interface_actions_controller.internet_priorities_changed(priorities)
 
     def internet_priorities_action_completed(
-        self,
-        router_id: int,
-        success: bool,
-        message: str,
-        applied_priorities: object,
+        self, router_id: int, success: bool, message: str, applied_priorities: object
     ) -> None:
-        if (
-            router_id
-            != self.get_selected_router_id()
-        ):
-            return
-
-        if success:
-            priorities = (
-                dict(applied_priorities)
-                if isinstance(
-                    applied_priorities,
-                    dict,
-                )
-                else {}
-            )
-            self.internet_tab.confirm_priorities(
-                priorities
-            )
-
-            QMessageBox.information(
-                self,
-                "Приоритеты изменены",
-                message,
-            )
-            self.statusBar().showMessage(
-                message,
-                5000,
-            )
-            return
-
-        self.internet_tab.rollback_priorities(
-            message
-        )
-        QMessageBox.warning(
-            self,
-            "Приоритеты не изменены",
-            message,
+        return self.interface_actions_controller.internet_priorities_action_completed(
+            router_id, success, message, applied_priorities
         )
 
-    def disconnect_selected_router(self) -> None:
-        self.router_connection_controller.disconnect_selected()
+    def change_rescue_mode(self, mode: str) -> None:
+        return self.rescue_mode_controller.change_rescue_mode(mode)
 
-    @staticmethod
-    def _format_connection_method(
-        value: object,
-    ) -> str:
-        text = str(
-            value
-            or "неизвестно"
-        ).strip()
-
-        lowered = text.lower()
-
-        if "keen" in lowered:
-            return "KeenDNS"
-
-        if lowered in {
-            "ip",
-            "local",
-            "local ip",
-            "direct",
-            "direct ip",
-        }:
-            return "по IP-адресу"
-
-        return text
-
-    @staticmethod
-    def router_status_state(
-        state: bool | None,
-        *,
-        checks_enabled: bool = True,
-    ) -> str:
-        if not checks_enabled:
-            return "unknown"
-        if state is True:
-            return "online"
-
-        if state is False:
-            return "offline"
-
-        return (
-            "checking"
-            if checks_enabled
-            else "unknown"
-        )
-
-    @Slot(int, int, bool, str)
-    def router_observation(self, rid, generation, online, address):
-        if self.router_status_worker.is_current(rid, generation):
-            self.router_connection_controller.reachability_changed(rid, online, address)
-
-    @Slot(int, int, bool)
-    def router_freshness_changed(self, rid: int, generation: int, stale: bool) -> None:
-        if not self.router_status_worker.is_current(rid, generation):
-            return
-        was_stale = rid in self.stale_router_reachability
-        if stale == was_stale:
-            return
-        if stale:
-            self.stale_router_reachability.add(rid)
-        else:
-            self.stale_router_reachability.discard(rid)
-        self.update_router_item_status(rid, self.router_reachability.get(rid))
-
-    def router_reachability_changed(
-        self,
-        router_id: int,
-        is_online: bool,
-        checked_address: str,
+    def rescue_mode_action_completed(
+        self, router_id: int, mode: str, success: bool, message: str, details: object
     ) -> None:
-        self.router_connection_controller.reachability_changed(router_id, is_online, checked_address)
-        self.update_fleet_overview()
+        return rescue_mode_action_completed(self, router_id, mode, success, message, details)
 
-    def set_router_item_disconnected(self, router_id: int) -> None:
-        self._paint_status_item(router_id, self.router_reachability.get(router_id))
+    def resolve_pending_rescue_mode(self, router_id: int, result: object) -> None:
+        return self.rescue_mode_controller.resolve_pending_rescue_mode(router_id, result)
 
-    def monitor_stopped(
-        self,
-        router_id: int,
-    ) -> None:
-        self.router_connection_controller.monitor_stopped(router_id)
+    def cancel_pending_rescue_mode(self, router_id: int) -> None:
+        return self.rescue_mode_controller.cancel_pending_rescue_mode(router_id)
 
-    def router_monitor_finished(
-        self,
-        router_id: int,
-        monitor: object,
-    ) -> None:
-        self.router_connection_controller.monitor_finished(
-            router_id,
-            monitor,
-        )
-
-    def _paint_status_item(self, router_id: int, online: bool | None) -> None:
-        item = self.router_items_by_id.get(router_id)
-        if item is not None:
-            state = self.router_status_state(
-                online, checks_enabled=self.reachability_checkbox.isChecked()
-            )
-            self._describe_router_row(item, self.router_profiles_by_id[router_id], state)
-
-    def update_router_item_status(self, router_id: int, is_online: bool | None) -> None:
-        if router_id not in self.router_profiles_by_id:
-            return
-        self._paint_status_item(router_id, is_online)
-        # A burst of background observations needs only one summary render.
-        if not self._fleet_refresh_timer.isActive():
-            self._fleet_refresh_timer.start(0)
+    # Nonblocking Qt shutdown
 
     def _shutdown_thread_candidates(self) -> list[object]:
         candidates = [
@@ -5365,10 +1391,7 @@ class MainWindow(QMainWindow):
             return False
 
     def _poll_shutdown_threads(self) -> None:
-        if any(
-            self._thread_is_running(thread)
-            for thread in self._shutdown_threads
-        ):
+        if any(self._thread_is_running(thread) for thread in self._shutdown_threads):
             return
 
         self._shutdown_poll_timer.stop()
@@ -5398,16 +1421,12 @@ class MainWindow(QMainWindow):
 
         self._shutdown_in_progress = True
         self.setEnabled(False)
-        self.statusBar().showMessage(
-            "Завершение фоновых запросов..."
-        )
+        self.statusBar().showMessage("Завершение фоновых запросов...")
 
         # Окно исчезает сразу, а цикл Qt остаётся активным,
         # пока сетевые потоки не выйдут самостоятельно.
         self.hide()
-        self._shutdown_threads = (
-            self._shutdown_thread_candidates()
-        )
+        self._shutdown_threads = self._shutdown_thread_candidates()
 
         for thread in self._shutdown_threads:
             try:
@@ -5420,8 +1439,3 @@ class MainWindow(QMainWindow):
             0,
             self._poll_shutdown_threads,
         )
-
-    def select_router_by_id(self, router_id: int) -> None:
-        item = self.router_items_by_id.get(router_id)
-        if item is not None:
-            self.router_list.setCurrentItem(item)

@@ -101,9 +101,12 @@ class ReleaseIntegrityTests(unittest.TestCase):
             / "main_window.py"
         )
         source = source_path.read_text(encoding="utf-8")
-        self.assertIn("RouterListWidget", source)
-        self.assertIn("router_order_changed", source)
+        sidebar = source_path.with_name("widgets") / "router_roster_sidebar.py"
+        roster = source_path.with_name("controllers") / "router_roster_controller.py"
+        self.assertIn("RouterListWidget", sidebar.read_text(encoding="utf-8"))
+        self.assertIn("router_order_changed.connect", source)
         self.assertIn("def save_router_order", source)
+        self.assertIn("database.set_router_order", roster.read_text(encoding="utf-8"))
 
     def test_dhcp_placeholder_tab_is_removed_and_journal_is_real(self) -> None:
         source = (
@@ -159,11 +162,15 @@ class ReleaseIntegrityTests(unittest.TestCase):
             / "controllers"
             / "router_connection_controller.py"
         )
-        main_source = main_window_path.read_text(encoding="utf-8")
+        ui_sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in main_window_path.parent.rglob("*.py")
+            if path != controller_path
+        )
         controller_source = controller_path.read_text(encoding="utf-8")
 
         self.assertEqual(
-            main_source.count("include_password=True"),
+            ui_sources.count("include_password=True"),
             0,
             "Главное окно не должно самостоятельно читать пароль",
         )
@@ -426,23 +433,23 @@ class ReleaseIntegrityTests(unittest.TestCase):
         )
 
     def test_main_window_populates_router_address_links(self) -> None:
-        source = (
-            Path(__file__).resolve().parents[1]
-            / "ui"
-            / "main_window.py"
+        ui = Path(__file__).resolve().parents[1] / "ui"
+        header = (ui / "widgets" / "router_header.py").read_text(encoding="utf-8")
+        presenter = (
+            ui / "controllers" / "monitoring_dashboard_presenter.py"
         ).read_text(encoding="utf-8")
 
         self.assertIn(
             "RouterAddressLinks",
-            source,
+            header,
         )
         self.assertIn(
-            "self.router_address_links.set_addresses",
-            source,
+            "router_address_links.set_addresses",
+            presenter,
         )
         self.assertIn(
-            "self.router_address_links.clear_addresses",
-            source,
+            "router_address_links.clear_addresses",
+            presenter,
         )
 
 

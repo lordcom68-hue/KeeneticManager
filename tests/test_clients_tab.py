@@ -681,10 +681,16 @@ class ClientsTabTests(unittest.TestCase):
             / "controllers"
             / "router_connection_controller.py"
         ).read_text(encoding="utf-8")
+        presenter_source = (
+            Path(__file__).resolve().parents[1]
+            / "ui"
+            / "controllers"
+            / "monitoring_dashboard_presenter.py"
+        ).read_text(encoding="utf-8")
         self.assertIn("self.clients_tab = ClientsTab()", source)
-        self.assertIn("self.clients_tab.set_networks(", source)
-        self.assertIn("self.clients_tab.set_clients(", source)
-        self.assertIn("self.clients_tab.set_ports(", source)
+        self.assertIn("clients_tab.set_networks(", presenter_source)
+        self.assertIn("clients_tab.set_clients(", presenter_source)
+        self.assertIn("clients_tab.set_ports(", presenter_source)
         self.assertIn(
             "self.clients_tab.wifi_access_change_requested.connect(",
             source,

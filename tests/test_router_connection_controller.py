@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
 from ui.controllers.router_connection_controller import (  # noqa: E402
     RouterConnectionController,
 )
@@ -132,6 +134,12 @@ class FakeDatabase:
 
 
 class RouterConnectionControllerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Some paths schedule a real Qt callback even with fake monitor objects.
+        # Do not rely on earlier, unrelated modules to create the event owner.
+        cls.app = QApplication.instance() or QApplication([])
+
     def make_window(self) -> tuple[SimpleNamespace, dict[str, list]]:
         calls: dict[str, list] = {
             "ui_state": [],
