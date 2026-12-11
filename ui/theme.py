@@ -66,7 +66,6 @@ QFrame#wifiClientCard,
 QFrame#routerPortCard,
 QFrame#clientSummaryChip,
 QFrame#journalSummaryChip,
-QFrame#clientDetailsPanel,
 QFrame#selectedClientPanel,
 QFrame#disabledPortsPanel {
     background-color: #151e2d;
@@ -110,7 +109,6 @@ QLabel#clientTabSubtitle,
 QLabel#journalSubtitle,
 QLabel#journalStatus,
 QLabel#journalVisibleCount,
-QLabel#clientDetailsSubtitle,
 QLabel#clientsEmptyLabel {
     color: #94a3b8;
 }
@@ -157,22 +155,7 @@ QPushButton#clientWifiAccessButton[danger="true"]:hover {
     border-color: rgba(251, 113, 133, 0.72);
 }
 
-QLabel#clientDetailsTitle {
-    color: #f8fafc;
-    font-size: 17px;
-    font-weight: 700;
-}
-
-QLabel#clientDetailsConnection {
-    color: #bfdbfe;
-    background-color: rgba(59, 130, 246, 0.12);
-    border: 1px solid rgba(96, 165, 250, 0.42);
-    border-radius: 7px;
-    padding: 6px 8px;
-}
-
-QScrollArea#clientsListScroll,
-QScrollArea#clientDetailsScroll {
+QScrollArea#clientsListScroll {
     background: transparent;
     border: none;
 }

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import capability_tokens
+
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -38,8 +40,8 @@ class RouterCapabilities:
         if not isinstance(ndw, dict):
             ndw = {}
 
-        features = _tokens(ndw.get("features"))
-        components = _tokens(ndw.get("components"))
+        features = capability_tokens(ndw.get("features"))
+        components = capability_tokens(ndw.get("components"))
         all_tokens = features | components
 
         usb_markers = {
@@ -116,21 +118,3 @@ class RouterCapabilities:
             keeneticos_major=major,
             keeneticos_minor=minor,
         )
-
-
-def _tokens(value: Any) -> set[str]:
-    if isinstance(value, str):
-        return {
-            item.strip().lower()
-            for item in value.split(",")
-            if item.strip()
-        }
-
-    if isinstance(value, (list, tuple, set)):
-        return {
-            str(item).strip().lower()
-            for item in value
-            if str(item).strip()
-        }
-
-    return set()

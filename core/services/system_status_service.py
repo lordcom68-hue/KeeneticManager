@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import find_first_value
+
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -312,22 +314,4 @@ class SystemStatusService:
         except (OverflowError, TypeError, ValueError):
             return None
 
-    def find_first_value(self, data: Any, keys: tuple[str, ...]) -> Any | None:
-        normalized_keys = {key.lower() for key in keys}
-
-        if isinstance(data, dict):
-            for key, value in data.items():
-                if str(key).lower() in normalized_keys and value is not None:
-                    return value
-            for value in data.values():
-                found = self.find_first_value(value, keys)
-                if found is not None:
-                    return found
-
-        elif isinstance(data, list):
-            for item in data:
-                found = self.find_first_value(item, keys)
-                if found is not None:
-                    return found
-
-        return None
+    find_first_value = staticmethod(find_first_value)

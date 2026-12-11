@@ -111,12 +111,6 @@ class RouterAddressLink(QLabel):
             and self._url.host()
         )
 
-    def set_url_opener(
-        self,
-        opener: UrlOpener,
-    ) -> None:
-        self._url_opener = opener
-
     def set_address(
         self,
         address: object,

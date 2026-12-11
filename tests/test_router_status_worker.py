@@ -62,8 +62,8 @@ class RouterStatusWorkerTests(unittest.TestCase):
         worker = RouterStatusWorker(paused=True)
         done = threading.Event()
         results = []
-        worker.status_changed.connect(
-            lambda rid, online, route: (results.append((rid, online, route)), done.set()), DIRECT
+        worker.observation.connect(
+            lambda rid, _generation, online, route: (results.append((rid, online, route)), done.set()), DIRECT
         )
         worker.set_routers([{"id": 1, "local_ip": address, "connection_mode": "local"}])
         worker.request_refresh()
@@ -133,13 +133,13 @@ class RouterStatusWorkerTests(unittest.TestCase):
             worker = RouterStatusWorker(interval_seconds=1.0, timeout_seconds=5.0)
             worker.set_routers([{"id": 1, "local_ip": slow}, {"id": 2, "local_ip": fast}])
 
-            def capture(rid, online, _address):
+            def capture(rid, _generation, online, _address):
                 if online:
                     counters[rid] += 1
                     if rid == 2 and counters[rid] >= 2:
                         fast_twice.set()
 
-            worker.status_changed.connect(capture, DIRECT)
+            worker.observation.connect(capture, DIRECT)
             worker.start()
             try:
                 self.assertTrue(entered.wait(2))
@@ -177,13 +177,13 @@ class RouterStatusWorkerTests(unittest.TestCase):
             worker.set_routers([{"id": n, "local_ip": addr} for n in range(12)])
             reported = set()
 
-            def report(rid, online, _route):
+            def report(rid, _generation, online, _route):
                 if online:
                     reported.add(rid)
                     if len(reported) == 12:
                         all_done.set()
 
-            worker.status_changed.connect(report, DIRECT)
+            worker.observation.connect(report, DIRECT)
             worker.request_refresh()
             worker.start()
             try:
@@ -207,8 +207,8 @@ class RouterStatusWorkerTests(unittest.TestCase):
             worker = RouterStatusWorker(timeout_seconds=0.5, paused=True)
             done = threading.Event()
             states = []
-            worker.status_changed.connect(
-                lambda _rid, online, _address: (states.append(online), done.set()), DIRECT
+            worker.observation.connect(
+                lambda _rid, _generation, online, _address: (states.append(online), done.set()), DIRECT
             )
             worker.set_routers([{"id": 1, "local_ip": addr}])
             worker.request_refresh()

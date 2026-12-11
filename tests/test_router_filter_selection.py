@@ -62,6 +62,7 @@ class RouterFilterSelectionTests(unittest.TestCase):
             self.assertEqual(status(), "online")
             self.window.router_freshness_changed(self.alpha, 18, True)
             self.assertEqual(status(), "stale")
+            self.app.processEvents()
             self.assertEqual(self.window.fleet_overview.values[1].text(), "0")
             self.window.router_freshness_changed(self.alpha, 18, False)
             self.assertEqual(status(), "online")
@@ -69,6 +70,21 @@ class RouterFilterSelectionTests(unittest.TestCase):
         self.window.reachability_checkbox.setChecked(False)
         self.assertEqual(status(), "unknown")
         self.assertFalse(self.window.stale_router_reachability)
+
+    def test_probe_burst_does_not_read_sqlite_or_repaint_summary_per_row(self):
+        self.app.processEvents()
+        controller = self.window.router_connection_controller
+        overview = self.window.fleet_overview
+        with (
+            patch.object(self.window.database, "get_router", side_effect=AssertionError("unexpected read")),
+            patch.object(overview, "update_state", wraps=overview.update_state) as render,
+        ):
+            controller.reachability_changed(self.alpha, True, "http://192.0.2.1")
+            controller.reachability_changed(self.beta, False, "")
+            self.assertEqual(render.call_count, 0)
+            self.app.processEvents()
+            self.assertEqual(render.call_count, 1)
+        self.assertEqual([w.text() for w in overview.values], ["2", "1", "1"])
 
     def test_explicit_selection_while_filtering_is_saved(self):
         self.window.select_router_by_id(self.beta)

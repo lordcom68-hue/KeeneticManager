@@ -1,4 +1,6 @@
 from ui.web_style import set_adaptive_style, web_mode
+
+from core.network_values import wifi_interfaces
 from ui.theme import apply_application_theme
 from ui.widgets.workspace import DashboardGrid, FleetOverview, Workspace
 import math
@@ -250,6 +252,11 @@ class MainWindow(QMainWindow):
             MONITOR_INTERVALS
         )
         self.routers: list[dict] = []
+        self.router_profiles_by_id: dict[int, dict] = {}
+        self.router_items_by_id: dict[int, QListWidgetItem] = {}
+        self._fleet_refresh_timer = QTimer(self)
+        self._fleet_refresh_timer.setSingleShot(True)
+        self._fleet_refresh_timer.timeout.connect(self.update_fleet_overview)
 
         self._shutdown_in_progress = False
         self._shutdown_ready = False
@@ -1233,8 +1240,9 @@ class MainWindow(QMainWindow):
     def update_fleet_overview(self):
         if not hasattr(self, "fleet_overview"):
             return
+        self._fleet_refresh_timer.stop()
         rid = self.get_selected_router_id()
-        selected = next((r for r in self.routers if r["id"] == rid), None)
+        selected = self.router_profiles_by_id.get(rid)
         fresh_states = {key: value for key, value in self.router_reachability.items()
                         if key not in self.stale_router_reachability}
         self.fleet_overview.update_state(self.routers, selected, fresh_states,
@@ -2123,6 +2131,7 @@ class MainWindow(QMainWindow):
             )
             self.routers = []
 
+        self.router_profiles_by_id = {int(router["id"]): router for router in self.routers}
         unchanged = {r["id"] for r in self.routers
                      if previous_profiles.get(r["id"]) == fingerprint(r)}
         for mapping in (self.router_reachability, self.router_reachable_address):
@@ -2170,16 +2179,14 @@ class MainWindow(QMainWindow):
         selected_router_id: int | None = None,
     ) -> None:
         blocker = QSignalBlocker(self.router_list)
+        self.router_items_by_id.clear()
         self.router_list.clear()
         selected_row = -1
         visible_ids = {
             int(router["id"])
             for router in routers
         }
-        complete_ids = {
-            int(router["id"])
-            for router in self.routers
-        }
+        complete_ids = self.router_profiles_by_id.keys()
         reordering_enabled = bool(
             len(routers) > 1
             and visible_ids == complete_ids
@@ -2244,6 +2251,7 @@ class MainWindow(QMainWindow):
             self._describe_router_row(item, router, status_state)
 
             self.router_list.addItem(item)
+            self.router_items_by_id[router_id] = item
 
             if router["id"] == selected_router_id:
                 selected_row = row
@@ -3285,29 +3293,7 @@ class MainWindow(QMainWindow):
             f"Удаление Wi-Fi сети «{ssid}»..."
         )
 
-    @staticmethod
-    def _wifi_network_interfaces(
-        network: dict,
-    ) -> list[str]:
-        raw = network.get("interfaces")
-
-        if isinstance(raw, list):
-            values = raw
-        else:
-            values = str(
-                network.get("interface_id")
-                or ""
-            ).split(",")
-
-        result: list[str] = []
-
-        for value in values:
-            text = str(value or "").strip()
-
-            if text and text not in result:
-                result.append(text)
-
-        return result
+    _wifi_network_interfaces = staticmethod(wifi_interfaces)
 
     def change_network_interfaces_state(
         self,
@@ -5305,47 +5291,11 @@ class MainWindow(QMainWindow):
         is_online: bool,
         checked_address: str,
     ) -> None:
-        self.router_connection_controller.reachability_changed(
-            router_id,
-            is_online,
-            checked_address,
-        )
+        self.router_connection_controller.reachability_changed(router_id, is_online, checked_address)
+        self.update_fleet_overview()
 
-    def refresh_router_statuses(
-        self,
-    ) -> None:
-        self.router_connection_controller.refresh_statuses()
-
-    def set_router_item_disconnected(
-        self,
-        router_id: int,
-    ) -> None:
-        for index in range(
-            self.router_list.count()
-        ):
-            item = self.router_list.item(index)
-            item_router_id = item.data(
-                self.ROUTER_ID_ROLE
-            )
-
-            if item_router_id != router_id:
-                continue
-
-            router = self.database.get_router(
-                router_id
-            )
-
-            if router is None:
-                return
-
-            reachability = (
-                self.router_reachability.get(
-                    router_id
-                )
-            )
-            state = self.router_status_state(reachability, checks_enabled=self.reachability_checkbox.isChecked())
-            self._describe_router_row(item, router, state)
-            return
+    def set_router_item_disconnected(self, router_id: int) -> None:
+        self._paint_status_item(router_id, self.router_reachability.get(router_id))
 
     def monitor_stopped(
         self,
@@ -5363,38 +5313,21 @@ class MainWindow(QMainWindow):
             monitor,
         )
 
-    def update_router_item_status(
-        self,
-        router_id: int,
-        is_online: bool | None,
-    ) -> None:
-        router = next(
-            (
-                item
-                for item in self.routers
-                if int(item["id"]) == router_id
-            ),
-            None,
-        )
-
-        if router is None:
-            return
-
-        self.update_fleet_overview()
-        for index in range(
-            self.router_list.count()
-        ):
-            item = self.router_list.item(index)
-            item_router_id = item.data(
-                self.ROUTER_ID_ROLE
+    def _paint_status_item(self, router_id: int, online: bool | None) -> None:
+        item = self.router_items_by_id.get(router_id)
+        if item is not None:
+            state = self.router_status_state(
+                online, checks_enabled=self.reachability_checkbox.isChecked()
             )
+            self._describe_router_row(item, self.router_profiles_by_id[router_id], state)
 
-            if item_router_id != router_id:
-                continue
-
-            self._describe_router_row(item, router, self.router_status_state(is_online,
-                                      checks_enabled=self.reachability_checkbox.isChecked()))
+    def update_router_item_status(self, router_id: int, is_online: bool | None) -> None:
+        if router_id not in self.router_profiles_by_id:
             return
+        self._paint_status_item(router_id, is_online)
+        # A burst of background observations needs only one summary render.
+        if not self._fleet_refresh_timer.isActive():
+            self._fleet_refresh_timer.start(0)
 
     def _shutdown_thread_candidates(self) -> list[object]:
         candidates = [
@@ -5488,20 +5421,7 @@ class MainWindow(QMainWindow):
             self._poll_shutdown_threads,
         )
 
-    def select_router_by_id(
-        self,
-        router_id: int,
-    ) -> None:
-        for index in range(
-            self.router_list.count()
-        ):
-            item = self.router_list.item(index)
-            item_router_id = item.data(
-                self.ROUTER_ID_ROLE
-            )
-
-            if item_router_id == router_id:
-                self.router_list.setCurrentRow(
-                    index
-                )
-                return
+    def select_router_by_id(self, router_id: int) -> None:
+        item = self.router_items_by_id.get(router_id)
+        if item is not None:
+            self.router_list.setCurrentItem(item)

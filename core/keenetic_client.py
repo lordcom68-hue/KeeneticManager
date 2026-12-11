@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import find_first_value
+
 import ipaddress
 from pathlib import Path
 import re
@@ -11,7 +13,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from core.topology_engine import TopologyEngine, TopologyResult
+from core.topology_engine import TopologyResult
 from core.rci import (
     DiagnosticCollector,
     RCI_ENDPOINTS,
@@ -1619,23 +1621,6 @@ class KeeneticClient:
             network_reference
         )
 
-    def extract_internet_connections(
-        self,
-        internet_data: dict[str, Any],
-        interface_data: dict[str, Any],
-    ) -> list[dict[str, Any]]:
-        """
-        Совместимый фасад. Вся классификация выполняется
-        отдельным TopologyEngine.
-        """
-        return TopologyEngine(
-            internet_data=internet_data,
-            interface_data=interface_data,
-            manually_disabled=(
-                self._manually_disabled_interfaces
-            ),
-        ).build_connections()
-
     @staticmethod
     def interface_is_enabled(
         item: dict[str, Any],
@@ -1757,55 +1742,6 @@ class KeeneticClient:
         return self.connection_classification_service.is_internet_candidate(
             item, interface_id, interface_type, is_wireless_isp, has_inet_port
         )
-
-    def detect_dedicated_wan_port(
-        self,
-        item: dict[str, Any],
-        interface_id: str,
-        interface_type: str,
-    ) -> dict[str, str]:
-        """
-        Определяет выделенный WAN-интерфейс Keenetic.
-
-        На некоторых моделях WAN представлен напрямую как
-        GigabitEthernet1 с вложенным объектом port, без связи
-        role=inet. Пользовательское имя у него часто равно ISP.
-        """
-        type_text = interface_type.lower()
-
-        if not any(
-            marker in type_text
-            for marker in (
-                "gigabitethernet",
-                "ethernet",
-            )
-        ):
-            return {}
-
-        if not (
-            self.truthy(item.get("global"))
-            or self.truthy(item.get("defaultgw"))
-        ):
-            return {}
-
-        port = item.get("port")
-
-        if not isinstance(port, dict):
-            return {}
-
-        port_id = str(
-            port.get("id")
-            or ""
-        ).strip()
-
-        # Для выделенного WAN-порта номер часто имеет
-        # техническое значение 0, поэтому не показываем его
-        # как пользовательский номер порта.
-        return {
-            "id": port_id or interface_id,
-            "label": "",
-            "port_role": "WAN-порт",
-        }
 
     def connection_display_name(
         self,
@@ -2332,42 +2268,6 @@ class KeeneticClient:
 
         return "—"
 
-    def extract_dns_servers(
-        self,
-        item: dict[str, Any],
-    ) -> list[str]:
-        result: list[str] = []
-
-        def walk(value: Any) -> None:
-            if isinstance(value, dict):
-                for key, nested in value.items():
-                    key_text = str(key).lower()
-
-                    if "dns" in key_text:
-                        collect(nested)
-                    else:
-                        walk(nested)
-
-            elif isinstance(value, list):
-                for nested in value:
-                    walk(nested)
-
-        def collect(value: Any) -> None:
-            if isinstance(value, str):
-                if value and value not in result:
-                    result.append(value)
-
-            elif isinstance(value, (list, tuple)):
-                for nested in value:
-                    collect(nested)
-
-            elif isinstance(value, dict):
-                for nested in value.values():
-                    collect(nested)
-
-        walk(item)
-        return result
-
     def set_internet_priorities(
         self, priorities: dict[str, int]
     ) -> tuple[bool, str]:
@@ -2604,19 +2504,6 @@ class KeeneticClient:
         return list(
             dict.fromkeys(errors)
         )
-
-    def post_dns_rci_command(
-        self,
-        payload: dict[str, Any],
-    ) -> tuple[bool, str]:
-        """
-        Отправляет структурную DNS-команду через /rci/.
-        """
-        success, _data, message = self.post_rci_query(
-            payload,
-            timeout=15,
-        )
-        return success, message
 
     def execute_parse_command(
         self,
@@ -4528,50 +4415,7 @@ class KeeneticClient:
         """Совместимый фасад SystemStatusService."""
         return self.system_status_service.extract_integer(data, keys)
 
-    def find_first_value(
-        self,
-        data: Any,
-        keys: tuple[str, ...],
-    ) -> Any | None:
-        normalized_keys = {
-            key.lower()
-            for key in keys
-        }
-
-        if isinstance(data, dict):
-            for key, value in data.items():
-                if (
-                    str(key).lower()
-                    in normalized_keys
-                    and value is not None
-                ):
-                    return value
-
-            for value in data.values():
-                found = self.find_first_value(
-                    value,
-                    keys,
-                )
-                if found is not None:
-                    return found
-
-        elif isinstance(data, list):
-            for item in data:
-                found = self.find_first_value(
-                    item,
-                    keys,
-                )
-                if found is not None:
-                    return found
-
-        return None
-
-    @staticmethod
-    def build_url(
-        host: str,
-        scheme: str,
-    ) -> str:
-        return RciTransport.build_url(host, scheme)
+    find_first_value = staticmethod(find_first_value)
 
     @staticmethod
     def normalize_host(
@@ -4584,9 +4428,3 @@ class KeeneticClient:
         base_url: str,
     ) -> bool:
         return RciTransport.should_verify_ssl(base_url)
-
-    @staticmethod
-    def remove_duplicates(
-        candidates: list[tuple[str, str]],
-    ) -> list[tuple[str, str]]:
-        return RciTransport.remove_duplicates(candidates)

@@ -92,15 +92,6 @@ class RciTransport:
             )
         return router_history_path(self.router_id)
 
-    def update_credentials(
-        self,
-        *,
-        username: str,
-        password: str,
-    ) -> None:
-        self.username = str(username or "")
-        self.password = str(password or "")
-
     def record_connection_plan(
         self,
         *,
@@ -1271,19 +1262,3 @@ class RciTransport:
     def should_verify_ssl(base_url: str) -> bool:
         # Never disable PKI checks, even for numeric HTTPS addresses.
         return True
-
-    @staticmethod
-    def remove_duplicates(
-        candidates: list[tuple[str, str]],
-    ) -> list[tuple[str, str]]:
-        result: list[tuple[str, str]] = []
-        seen: set[str] = set()
-
-        for candidate in candidates:
-            url = candidate[0]
-            if url in seen:
-                continue
-            seen.add(url)
-            result.append(candidate)
-
-        return result

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import mac_address
+
 import ipaddress
 from typing import Any
 
@@ -962,29 +964,7 @@ class CableInternetCreationDialog(QDialog):
                 or "8.8.8.8"
             )
 
-    @staticmethod
-    def _normalize_mac(
-        value: str,
-    ) -> str:
-        compact = "".join(
-            character
-            for character in str(value or "")
-            if character.isalnum()
-        ).upper()
-
-        if (
-            len(compact) != 12
-            or any(
-                character not in "0123456789ABCDEF"
-                for character in compact
-            )
-        ):
-            return ""
-
-        return ":".join(
-            compact[index:index + 2]
-            for index in range(0, 12, 2)
-        )
+    _normalize_mac = staticmethod(mac_address)
 
     @staticmethod
     def _normalize_host(

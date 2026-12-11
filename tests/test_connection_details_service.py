@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 
 from core.keenetic_client import KeeneticClient
+from core.network_values import first_ipv6_address
+from core.services.connection_details_service import ConnectionDetailsService
+from ui.widgets.internet_tab import InternetConnectionCard
 
 
 DETAIL_METHODS = (
@@ -16,7 +19,6 @@ DETAIL_METHODS = (
     "enrich_cable_protocol_change_details",
     "enrich_connection_details",
     "enrich_basic_interface_fields",
-    "extract_ipv6_address",
     "normalize_connection_detail",
     "extract_ipv6_details",
 )
@@ -264,6 +266,10 @@ class SourceBoundaryTests(unittest.TestCase):
                     self.method_span(client, "KeeneticClient", method_name),
                     25,
                 )
+
+    def test_dashboard_and_service_use_the_same_read_only_ipv6_parser(self) -> None:
+        self.assertIs(ConnectionDetailsService.extract_ipv6_address, first_ipv6_address)
+        self.assertIs(InternetConnectionCard._format_ipv6_address, first_ipv6_address)
 
     def test_detail_service_contains_no_router_writes(self) -> None:
         source = (

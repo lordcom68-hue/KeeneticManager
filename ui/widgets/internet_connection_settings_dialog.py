@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import mac_address
+
 import ipaddress
 import re
 from typing import Any
@@ -2357,29 +2359,7 @@ class InternetConnectionSettingsDialog(QDialog):
             "mode": "factory",
         }
 
-    @staticmethod
-    def _normalize_mac_address(
-        value: str,
-    ) -> str:
-        compact = "".join(
-            character
-            for character in str(value or "")
-            if character.isalnum()
-        ).upper()
-
-        if (
-            len(compact) != 12
-            or any(
-                character not in "0123456789ABCDEF"
-                for character in compact
-            )
-        ):
-            return ""
-
-        return ":".join(
-            compact[index:index + 2]
-            for index in range(0, 12, 2)
-        )
+    _normalize_mac_address = staticmethod(mac_address)
 
     def _validated_mac_settings(
         self,

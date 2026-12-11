@@ -508,15 +508,6 @@ class RouterMonitor(QThread):
             ),
         )
 
-    def request_create_wired_ipoe(
-        self,
-        settings: dict,
-    ) -> None:
-        self._put_action(
-            "create_wired_ipoe",
-            dict(settings),
-        )
-
     def request_create_cable_internet(
         self,
         settings: dict,
@@ -1609,15 +1600,6 @@ class RouterMonitor(QThread):
     ) -> None:
         with self._lock:
             self._paused = bool(paused)
-        self._wake_event.set()
-
-    def update_router_data(
-        self,
-        router: dict,
-    ) -> None:
-        with self._lock:
-            self.router = dict(router)
-            self._invalidate_action_session_locked()
         self._wake_event.set()
 
     def router_snapshot(self) -> dict[str, Any]:

@@ -498,7 +498,8 @@ class RouterConnectionController:
         if not window.reachability_checkbox.isChecked():
             return
 
-        if not any(int(r["id"]) == router_id for r in window.routers):
+        router = window.router_profiles_by_id.get(router_id)
+        if router is None:
             return
         previous = window.router_reachability.get(router_id)
         if previous is is_online and window.router_reachable_address.get(router_id, "") == checked_address:
@@ -514,13 +515,8 @@ class RouterConnectionController:
         if previous is is_online:
             return
 
-        router = window.database.get_router(router_id)
-        if router is not None:
-            state_text = "доступен" if is_online else "недоступен с этого ПК"
-            window.statusBar().showMessage(
-                f"Роутер «{router['name']}» {state_text}",
-                3000,
-            )
+        state_text = "доступен" if is_online else "недоступен с этого ПК"
+        window.statusBar().showMessage(f"Роутер «{router['name']}» {state_text}", 3000)
 
     def refresh_statuses(self) -> None:
         self.status_worker.set_routers(self.window.routers)

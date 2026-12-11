@@ -552,8 +552,8 @@ class ReachabilitySchedulingTests(unittest.TestCase):
             timeout_seconds=0.5,
             paused=True,
         )
-        worker.status_changed.connect(
-            lambda _router_id, online, _address: (
+        worker.observation.connect(
+            lambda _router_id, _generation, online, _address: (
                 statuses.append(bool(online)),
                 received.set(),
             ),

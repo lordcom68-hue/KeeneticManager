@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import switch_is_on, mac_address
+
 import ipaddress
 import time
 from dataclasses import dataclass
@@ -79,24 +81,7 @@ class InterfaceService:
             ),
         )
 
-    @staticmethod
-    def truthy(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-
-        if isinstance(value, (int, float)):
-            return value != 0
-
-        if isinstance(value, str):
-            return value.strip().lower() in {
-                "yes",
-                "true",
-                "1",
-                "on",
-                "enabled",
-            }
-
-        return False
+    truthy = staticmethod(switch_is_on)
 
     @staticmethod
     def prefix_from_ipv4_mask(value: Any) -> int | None:
@@ -177,25 +162,7 @@ class InterfaceService:
             return ""
         return str(address)
 
-    @staticmethod
-    def normalize_mac_address(value: Any) -> str:
-        compact = "".join(
-            character
-            for character in str(value or "")
-            if character.isalnum()
-        ).upper()
-        if (
-            len(compact) != 12
-            or any(
-                character not in "0123456789ABCDEF"
-                for character in compact
-            )
-        ):
-            return ""
-        return ":".join(
-            compact[index:index + 2]
-            for index in range(0, 12, 2)
-        )
+    normalize_mac_address = staticmethod(mac_address)
 
     @classmethod
     def extract_configured_mac_settings(

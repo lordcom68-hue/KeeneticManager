@@ -26,7 +26,6 @@ from core.services.router_probe import RouterProbe, router_probe_tls
 class RouterStatusWorker(QThread):
     """Read-only, independently scheduled checks of explicitly saved endpoints."""
 
-    status_changed = Signal(int, bool, str)  # retained for older consumers
     observation = Signal(int, int, bool, str)  # id, profile generation, reachable, route
     freshness_changed = Signal(int, int, bool)  # id, profile generation, stale
     _wake = Signal()
@@ -259,5 +258,4 @@ class _StatusSchedule(QObject):
                 self._valid_until.pop(key, None)
             self._set_stale(key, result.transient_failure_suppressed)
             self._worker.observation.emit(*key, result.online, result.address)
-            self._worker.status_changed.emit(key[0], result.online, result.address)
         self.reschedule()
