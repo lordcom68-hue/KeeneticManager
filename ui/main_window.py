@@ -317,6 +317,7 @@ class MainWindow(QMainWindow):
             int,
             str,
         ] = {}
+        self.stale_router_reachability: set[int] = set()
 
         self.router_connection_controller = RouterConnectionController(self)
         self.settings_tab_controller = SettingsTabController(self)
@@ -328,6 +329,9 @@ class MainWindow(QMainWindow):
         self.router_status_worker = (
             self.router_connection_controller.status_worker
         )
+        freshness_changed = getattr(self.router_status_worker, "freshness_changed", None)
+        if freshness_changed is not None:
+            freshness_changed.connect(self.router_freshness_changed)
 
         # Результаты групповых операций над объединённой
         # Wi-Fi сетью 2.4/5 ГГц. Окно показывается один раз
@@ -1231,7 +1235,9 @@ class MainWindow(QMainWindow):
             return
         rid = self.get_selected_router_id()
         selected = next((r for r in self.routers if r["id"] == rid), None)
-        self.fleet_overview.update_state(self.routers, selected, self.router_reachability,
+        fresh_states = {key: value for key, value in self.router_reachability.items()
+                        if key not in self.stale_router_reachability}
+        self.fleet_overview.update_state(self.routers, selected, fresh_states,
                                         self.reachability_checkbox.isChecked(),
                                         self.router_monitor_ui_state(rid),
                                         bool(self.search_input.text().strip()))
@@ -2099,10 +2105,7 @@ class MainWindow(QMainWindow):
         )
 
         if selected_router_id is None:
-            try:
-                selected_router_id = int(self.settings.value("workspace/last_router_id", 0))
-            except (TypeError, ValueError):
-                selected_router_id = None
+            selected_router_id = self.saved_router_selection()
         def fingerprint(r):
             return r.get("local_ip"), r.get("keendns"), r.get("connection_mode")
         previous_profiles = {r["id"]: fingerprint(r) for r in self.routers}
@@ -2125,6 +2128,7 @@ class MainWindow(QMainWindow):
         for mapping in (self.router_reachability, self.router_reachable_address):
             for rid in set(mapping) - unchanged:
                 mapping.pop(rid, None)
+        self.stale_router_reachability.intersection_update(unchanged)
         self.persisted_router_status = {
             int(router["id"]): bool(
                 router.get("status")
@@ -2249,23 +2253,28 @@ class MainWindow(QMainWindow):
                 selected_row
             )
 
-        elif self.router_list.count() > 0:
+        filtered = bool(self.search_input.text().strip())
+        if selected_row < 0 and not filtered and self.router_list.count() > 0:
             self.router_list.setCurrentRow(0)
 
         del blocker
-        self.router_selected(self.router_list.currentItem(), None)
-        self.update_fleet_overview()
+        self.router_selected(
+            self.router_list.currentItem(), None, persist_selection=not filtered
+        )
 
     def _describe_router_row(self, item, profile, state):
         rid = int(profile["id"])
         # An auth failure is actionable and different from an unreachable host.
         auth = self.last_monitor_results.get(rid)
-        if (state != "offline" and rid in self.router_monitors
-                and getattr(auth, "connection_state", "") == "authentication_required"):
+        if state in {"online", "checking"} and rid in self.stale_router_reachability:
+            state = "stale"
+        elif (state in {"online", "checking"} and rid in self.router_monitors
+              and getattr(auth, "connection_state", "") == "authentication_required"):
             state = "authentication"
         words = {"online": "В сети", "offline": "Недоступен с этого ПК",
                  "checking": "Проверка…", "unknown": "Проверка приостановлена",
-                 "authentication": "Требуется вход"}
+                 "authentication": "Требуется вход",
+                 "stale": "Доступность не подтверждена · проверяем"}
         route = self.router_reachable_address.get(rid, "")
         subtitle = words[state]
         if state == "online" and route:
@@ -2679,11 +2688,19 @@ class MainWindow(QMainWindow):
         self,
         current: QListWidgetItem | None,
         previous: QListWidgetItem | None,
+        *,
+        persist_selection: bool = True,
     ) -> None:
         self.router_connection_controller.router_selected(current, previous)
-        if current is not None and not self.search_input.text().strip():
+        if current is not None and persist_selection:
             self.settings.setValue("workspace/last_router_id", current.data(self.ROUTER_ID_ROLE))
         self.update_fleet_overview()
+
+    def saved_router_selection(self) -> int | None:
+        try:
+            return int(self.settings.value("workspace/last_router_id", 0)) or None
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     def show_router_information(
         self,
@@ -2816,9 +2833,9 @@ class MainWindow(QMainWindow):
         search_text: str,
     ) -> None:
         search_text = search_text.strip().lower()
-        selected_router_id = (
-            self.get_selected_router_id()
-        )
+        selected_router_id = self.get_selected_router_id()
+        if selected_router_id is None:
+            selected_router_id = self.saved_router_selection()
 
         if not search_text:
             self.display_routers(
@@ -2857,6 +2874,7 @@ class MainWindow(QMainWindow):
         self,
         enabled: bool,
     ) -> None:
+        self.stale_router_reachability.clear()
         self.router_connection_controller.toggle_reachability_checks(enabled)
 
     def change_refresh_interval(
@@ -5268,6 +5286,19 @@ class MainWindow(QMainWindow):
         if self.router_status_worker.is_current(rid, generation):
             self.router_connection_controller.reachability_changed(rid, online, address)
 
+    @Slot(int, int, bool)
+    def router_freshness_changed(self, rid: int, generation: int, stale: bool) -> None:
+        if not self.router_status_worker.is_current(rid, generation):
+            return
+        was_stale = rid in self.stale_router_reachability
+        if stale == was_stale:
+            return
+        if stale:
+            self.stale_router_reachability.add(rid)
+        else:
+            self.stale_router_reachability.discard(rid)
+        self.update_router_item_status(rid, self.router_reachability.get(rid))
+
     def router_reachability_changed(
         self,
         router_id: int,
@@ -5335,7 +5366,7 @@ class MainWindow(QMainWindow):
     def update_router_item_status(
         self,
         router_id: int,
-        is_online: bool,
+        is_online: bool | None,
     ) -> None:
         router = next(
             (

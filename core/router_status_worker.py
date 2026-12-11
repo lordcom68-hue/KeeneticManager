@@ -1,33 +1,36 @@
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from functools import lru_cache
-import http.client
-import json
-import ssl
+import math
 import threading
+import time
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QEventLoop,
+    QObject,
+    QThread,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QSslConfiguration
 
 from core.services.crash_report_service import report_background_exception
 from core.services.reachability import ReachabilityTracker
-from core.services.router_endpoint import is_keenetic_version, parse_endpoint, router_endpoints
-
-
-@lru_cache(maxsize=1)
-def _trusted_context() -> ssl.SSLContext:
-    # The read-only context can be reused by simultaneous outbound HTTPS checks.
-    return ssl.create_default_context()
+from core.services.router_endpoint import router_endpoints
+from core.services.router_probe import RouterProbe, router_probe_tls
 
 
 class RouterStatusWorker(QThread):
-    """Read-only probes of explicitly saved endpoints. No login, discovery or writes."""
+    """Read-only, independently scheduled checks of explicitly saved endpoints."""
 
     status_changed = Signal(int, bool, str)  # retained for older consumers
     observation = Signal(int, int, bool, str)  # id, profile generation, reachable, route
-    cycle_completed = Signal()
+    freshness_changed = Signal(int, int, bool)  # id, profile generation, stale
+    _wake = Signal()
     MAX_PARALLEL = 4
-    MAX_VERSION_BYTES = 32_768
 
     def __init__(self, interval_seconds=3.0, timeout_seconds=1.5, paused=False, parent=None):
         super().__init__(parent)
@@ -36,22 +39,19 @@ class RouterStatusWorker(QThread):
         self._routers: list[dict] = []
         self._generations: dict[int, int] = {}
         self._next_generation = 0
-        self._routers_lock = threading.Lock()
-        self._state_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._paused = bool(paused)
         self._refresh_requested = False
         self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
         self._reachability = ReachabilityTracker(failure_threshold=3)
 
     def set_routers(self, routers: list[dict]) -> None:
-        # Do not retain account data or vault references in the probe worker.
         current = [
             {k: r.get(k) for k in ("id", "local_ip", "keendns", "connection_mode")}
             for r in routers
             if r.get("id") is not None
         ]
-        with self._routers_lock:
+        with self._lock:
             old = {int(r["id"]): r for r in self._routers}
             stable = {int(r["id"]) for r in current if old.get(int(r["id"])) == r}
             self._generations = {
@@ -59,156 +59,205 @@ class RouterStatusWorker(QThread):
             }
             for r in current:
                 rid = int(r["id"])
-                if rid not in stable:
+                if rid not in self._generations:
                     self._next_generation += 1
                     self._generations[rid] = self._next_generation
             self._reachability.retain_only(stable)
             self._routers = current
-        self._wake_event.set()
+        self._wake.emit()
 
     def is_current(self, router_id: int, generation: int) -> bool:
-        with self._routers_lock:
+        with self._lock:
             return self._generations.get(router_id) == generation and not self._stop_event.is_set()
 
     def request_refresh(self) -> None:
-        with self._state_lock:
+        with self._lock:
+            if self._refresh_requested:
+                return
             self._refresh_requested = True
-        self._wake_event.set()
+        self._wake.emit()
 
     def set_paused(self, paused: bool) -> None:
-        with self._state_lock:
+        with self._lock:
+            if self._paused == bool(paused):
+                return
             self._paused = bool(paused)
-        # Queued Qt signals from the old cycle cannot recolor a paused or
-        # resumed inventory. A new check starts with no stale debounce state.
-        with self._routers_lock:
+            self._refresh_requested = False
+            # Delayed Qt signals from a previous mode cannot recolor rows.
             self._reachability.clear()
             for rid in self._generations:
                 self._next_generation += 1
                 self._generations[rid] = self._next_generation
-        self._wake_event.set()
+        self._wake.emit()
 
     def is_paused(self) -> bool:
-        with self._state_lock:
+        with self._lock:
             return self._paused
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._wake_event.set()
+        self._wake.emit()
+
+    def _snapshot(self) -> tuple[dict[tuple[int, int], dict], bool, bool]:
+        with self._lock:
+            refresh = self._refresh_requested
+            self._refresh_requested = False
+            return (
+                {(int(r["id"]), self._generations[int(r["id"])]): r for r in self._routers},
+                self._paused,
+                refresh,
+            )
+
+    def _result(self, key: tuple[int, int], online: bool, address: str):
+        rid, generation = key
+        with self._lock:
+            if self._generations.get(rid) != generation or self._stop_event.is_set():
+                return None
+            return self._reachability.update(router_id=rid, probe_online=online, address=address)
+
+    def _new_probe(
+        self, manager: QNetworkAccessManager, profile: dict, tls: QSslConfiguration, parent: QObject
+    ) -> RouterProbe:
+        return RouterProbe(manager, router_endpoints(profile), self.timeout_seconds, tls, parent)
 
     def run(self) -> None:
-        with ThreadPoolExecutor(max_workers=self.MAX_PARALLEL, thread_name_prefix="roster") as pool:
-            while not self._stop_event.is_set():
-                self._wake_event.clear()
-                with self._state_lock:
-                    force = self._refresh_requested
-                    self._refresh_requested = False
-                    paused = self._paused
-                if paused and not force:
-                    self._wake_event.wait(0.25)
-                    continue
-                with self._routers_lock:
-                    snapshot = [(r, self._generations[int(r["id"])]) for r in self._routers]
-                self._run_cycle(pool, snapshot, force)
-                if not self._stop_event.is_set():
-                    self.cycle_completed.emit()
-                self._wake_event.wait(self.interval_seconds if not self.is_paused() else 0.1)
-
-    def _run_cycle(self, pool, snapshot, force):
-        entries = iter(snapshot)
-        pending = {}
+        loop = QEventLoop()
+        scheduler = _StatusSchedule(self, loop)
+        self._wake.connect(scheduler.pump, Qt.ConnectionType.QueuedConnection)
+        scheduler.reschedule()
         try:
-            while not self._stop_event.is_set() and (force or not self.is_paused()):
-                while len(pending) < self.MAX_PARALLEL:
-                    pair = next(entries, None)
-                    if pair is None:
-                        break
-                    router, generation = pair
-                    rid = int(router["id"])
-                    if self.is_current(rid, generation):
-                        pending[pool.submit(self._check_router, router)] = (rid, generation)
-                if not pending:
-                    return
-                done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                for future in done:
-                    rid, generation = pending.pop(future)
-                    try:
-                        online, address = future.result()
-                    except Exception as error:
-                        report_background_exception(
-                            "router_status_worker.probe", error, details={"router_id": rid}
-                        )
-                        online, address = False, ""
-                    with self._routers_lock:
-                        if self._generations.get(rid) != generation or self._stop_event.is_set():
-                            continue
-                        result = self._reachability.update(
-                            router_id=rid, probe_online=online, address=address
-                        )
-                    self.observation.emit(rid, generation, result.online, result.address)
-                    self.status_changed.emit(rid, result.online, result.address)
+            loop.exec()
         finally:
-            for future in pending:
-                future.cancel()
+            self._wake.disconnect(scheduler.pump)
+            scheduler.cancel()
+            scheduler.deleteLater()
+            # Destruct the manager and its sockets in their own thread.
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
-    def _check_router(self, router: dict) -> tuple[bool, str]:
-        for target in router_endpoints(router):
-            if self._stop_event.is_set():
+
+class _StatusSchedule(QObject):
+    """State owned only by the Qt I/O thread; no global polling barrier."""
+
+    def __init__(self, worker: RouterStatusWorker, loop: QEventLoop) -> None:
+        super().__init__()
+        self._worker = worker
+        self._loop = loop
+        self._manager = QNetworkAccessManager(self)
+        self._manager.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self._tls = router_probe_tls()
+        self._due: dict[tuple[int, int], float] = {}
+        self._active: dict[tuple[int, int], RouterProbe] = {}
+        self._forced: set[tuple[int, int]] = set()
+        self._valid_until: dict[tuple[int, int], float] = {}
+        self._stale: set[tuple[int, int]] = set()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.pump)
+
+    def reschedule(self) -> None:
+        self._timer.start(0)
+
+    def cancel(self) -> None:
+        self._timer.stop()
+        for key in tuple(self._active):
+            self._cancel_probe(key)
+
+    def _cancel_probe(self, key: tuple[int, int]) -> None:
+        probe = self._active.pop(key)
+        probe.cancel()
+        probe.deleteLater()
+
+    @Slot()
+    def pump(self) -> None:
+        if self._worker._stop_event.is_set():
+            self.cancel()
+            self._loop.quit()
+            return
+        self._timer.stop()
+        profiles, paused, refresh = self._worker._snapshot()
+        now = time.monotonic()
+        for key in self._due.keys() - profiles.keys():
+            self._due.pop(key, None)
+            self._valid_until.pop(key, None)
+            self._stale.discard(key)
+            if key in self._active:
+                self._cancel_probe(key)
+        self._forced.intersection_update(profiles)
+        for key in profiles:
+            self._due.setdefault(key, now)
+
+        if refresh:
+            # A running probe is already a check for this manual request;
+            # do not launch a redundant second request for the same profile.
+            self._forced.update(profiles.keys() - self._active.keys())
+            for key in self._forced:
+                self._due[key] = now
+
+        for key, due in tuple(self._valid_until.items()):
+            if now >= due:
+                self._valid_until.pop(key)
+                self._set_stale(key, True)
+
+        # The earliest due profiles get the available slots. A quick result
+        # schedules only its own next poll, without waiting for other hosts.
+        ready = sorted(
+            (self._due[key], key)
+            for key in profiles
+            if key not in self._active and (not paused or key in self._forced)
+        )
+        for due, key in ready:
+            if due > now or len(self._active) >= self._worker.MAX_PARALLEL:
                 break
-            if self._check_keendns_http(target.scheme, target.host, target.port):
-                return True, target.url
-        return False, ""
+            self._forced.discard(key)
+            self._start_probe(key, profiles[key])
 
-    def _check_keendns_http(self, scheme: str, host: str, port: int) -> bool:
-        """Probe the management service, never just a TCP listener or proxy HTML."""
-        connection = None
+        deadlines = list(self._valid_until.values())
+        if len(self._active) < self._worker.MAX_PARALLEL:
+            deadlines.extend(
+                self._due[key]
+                for key in profiles
+                if key not in self._active and (not paused or key in self._forced)
+            )
+        if deadlines:
+            delay = math.ceil((min(deadlines) - time.monotonic()) * 1000)
+            self._timer.start(min(2**31 - 1, max(0, delay)))
+
+    def _start_probe(self, key: tuple[int, int], profile: dict) -> None:
         try:
-            if scheme == "https":
-                connection = http.client.HTTPSConnection(
-                    host,
-                    port=port,
-                    timeout=self.timeout_seconds,
-                    context=_trusted_context(),
+            probe = self._worker._new_probe(self._manager, profile, self._tls, self)
+            self._active[key] = probe
+            probe.finished.connect(lambda online, address: self._finish(key, online, address))
+            probe.start()
+        except Exception as error:
+            report_background_exception(
+                "router_status_worker.probe", error, details={"router_id": key[0]}
+            )
+            self._finish(key, False, "")
+
+    def _set_stale(self, key: tuple[int, int], stale: bool) -> None:
+        if stale != (key in self._stale):
+            if stale:
+                self._stale.add(key)
+            else:
+                self._stale.discard(key)
+            if self._worker.is_current(*key):
+                self._worker.freshness_changed.emit(*key, stale)
+
+    def _finish(self, key: tuple[int, int], online: bool, address: str) -> None:
+        if key in self._active:
+            self._cancel_probe(key)
+        now = time.monotonic()
+        self._due[key] = now + self._worker.interval_seconds
+        result = self._worker._result(key, online, address)
+        if result is not None:
+            if online:
+                # Without a new observation, never present old green forever.
+                self._valid_until[key] = (
+                    now + self._worker.interval_seconds + 2 * self._worker.timeout_seconds
                 )
             else:
-                connection = http.client.HTTPConnection(
-                    host, port=port, timeout=self.timeout_seconds
-                )
-            headers = {
-                "Accept": "application/json",
-                "User-Agent": "KeeneticManager/RouterStatusCheck",
-            }
-            connection.request("GET", "/auth", headers=headers)
-            response = connection.getresponse()
-            if response.status == 401:
-                return all(
-                    (response.getheader(key) or "").strip()
-                    for key in ("X-NDM-Realm", "X-NDM-Challenge")
-                )
-            if (
-                response.status != 200
-                or "html" in (response.getheader("Content-Type") or "").lower()
-            ):
-                return False
-            # Some configurations do not challenge. Confirm the expected
-            # version schema rather than accepting any 200 (e.g. a portal).
-            connection.close()
-            if self._stop_event.is_set():
-                return False
-            connection.request("GET", "/rci/show/version", headers=headers)
-            version = connection.getresponse()
-            if version.status != 200:
-                return False
-            raw = version.read(self.MAX_VERSION_BYTES + 1)
-            if len(raw) > self.MAX_VERSION_BYTES:
-                return False
-            data = json.loads(raw)
-            return is_keenetic_version(data)
-        except (OSError, http.client.HTTPException, ValueError, RecursionError):
-            return False
-        finally:
-            if connection is not None:
-                connection.close()
-
-    def _keendns_targets(self, value: str) -> list[tuple[str, str, int]]:
-        endpoint = parse_endpoint(value, remote=True)
-        return [(endpoint.scheme, endpoint.host, endpoint.port)] if endpoint else []
+                self._valid_until.pop(key, None)
+            self._set_stale(key, result.transient_failure_suppressed)
+            self._worker.observation.emit(*key, result.online, result.address)
+            self._worker.status_changed.emit(key[0], result.online, result.address)
+        self.reschedule()

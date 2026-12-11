@@ -51,6 +51,7 @@ class RouterItemDelegate(QStyledItemDelegate):
         "online": QColor("#34D399"),
         "offline": QColor("#FB7185"),
         "checking": QColor("#FBBF24"),
+        "stale": QColor("#FBBF24"),
         "unknown": QColor("#64748B"),
         "authentication": QColor("#FBBF24"),
     }
@@ -315,6 +316,7 @@ class RouterItemDelegate(QStyledItemDelegate):
             "online",
             "offline",
             "checking",
+            "stale",
             "unknown",
             "authentication",
         }:

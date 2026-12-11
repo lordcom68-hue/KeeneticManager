@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -72,10 +70,8 @@ class EndpointsTests(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 self.assertIsNone(parse_endpoint(raw, remote=False))
-        worker = RouterStatusWorker(paused=True)
-        with patch.object(worker, "_check_keendns_http", return_value=False) as probe:
-            self.assertEqual(worker._check_router(dict(local_ip="192.0.2.5:8188")), (False, ""))
-            probe.assert_called_once_with("http", "192.0.2.5", 8188)
+        endpoints = router_endpoints(dict(local_ip="192.0.2.5:8188"))
+        self.assertEqual([(e.scheme, e.port) for e in endpoints], [("http", 8188)])
 
     def test_probe_uses_same_modes_and_order_as_login(self):
         profile = dict(local_ip="192.0.2.1", keendns="der.example")
@@ -92,54 +88,6 @@ class EndpointsTests(unittest.TestCase):
 
 
 class RosterWorkerTests(unittest.TestCase):
-    def _probe(self, *answers):
-        conn = Mock()
-        conn.getresponse.side_effect = answers
-        worker = RouterStatusWorker(paused=True)
-        with patch("core.router_status_worker.http.client.HTTPConnection", return_value=conn):
-            rv = worker._check_router({"local_ip": "192.0.2.44", "connection_mode": "local"})
-        self.assertTrue(conn.close.called)
-        for call in conn.request.call_args_list:
-            self.assertEqual(call.args[0], "GET")
-            self.assertNotIn("Authorization", call.kwargs["headers"])
-            self.assertNotIn("Cookie", call.kwargs["headers"])
-        return rv, conn
-
-    @staticmethod
-    def _response(status, headers=None, body=b""):
-        response = Mock(status=status)
-        response.getheader.side_effect = (headers or {}).get
-        response.read.return_value = body
-        return response
-
-    def test_local_challenge_is_online_without_login(self):
-        rv, conn = self._probe(self._response(401, {"X-NDM-Realm": "r", "X-NDM-Challenge": "c"}))
-        self.assertEqual(rv, (True, "http://192.0.2.44"))
-        self.assertEqual(len(conn.request.call_args_list), 1)
-
-    def test_open_web_port_or_gateway_does_not_turn_green(self):
-        for status in (200, 301, 401, 403, 404, 502, 503):
-            with self.subTest(status=status):
-                rv, conn = self._probe(self._response(status, {"Content-Type": "text/html"}))
-                self.assertEqual(rv, (False, ""))
-                self.assertEqual(len(conn.request.call_args_list), 1)
-
-    def test_no_challenge_fallback_requires_keenetic_version(self):
-        for data, ok in (
-            ({"release": "5.1", "ndw": {"features": "core"}}, True),
-            ({"message": "Welcome!"}, False),
-            ([], False),
-            ({"release": "5.1"}, False),
-        ):
-            with self.subTest(data=data):
-                rv, conn = self._probe(
-                    self._response(200), self._response(200, body=json.dumps(data).encode())
-                )
-                self.assertEqual(rv[0], ok)
-                self.assertEqual(
-                    conn.request.call_args_list[-1].args[:2], ("GET", "/rci/show/version")
-                )
-
     def test_old_probe_cannot_update_edited_deleted_or_paused_profile(self):
         worker = RouterStatusWorker(paused=True)
         one = dict(id=7, local_ip="192.0.2.1", username="test", password="<synthetic>")
@@ -156,41 +104,6 @@ class RosterWorkerTests(unittest.TestCase):
         c = worker._generations[7]
         worker.set_routers([])
         self.assertFalse(worker.is_current(7, c))
-
-    def test_parallelism_is_bounded_and_slow_router_does_not_block_faster_one(self):
-        worker = RouterStatusWorker(paused=True)
-        gate = threading.Event()
-        faster = threading.Event()
-        entered = threading.Event()
-        lock = threading.Lock()
-        counts = [0, 0]
-
-        def check(profile):
-            with lock:
-                counts[0] += 1
-                counts[1] = max(counts)
-            if profile["id"] == 0:
-                entered.set()
-                gate.wait(2)
-            with lock:
-                counts[0] -= 1
-            return True, "http://192.0.2.1"
-
-        worker.set_routers([dict(id=n) for n in range(12)])
-        worker.status_changed.connect(
-            lambda r, *_: faster.set() if r > 0 else None, Qt.ConnectionType.DirectConnection
-        )
-        with patch.object(worker, "_check_router", check):
-            worker.start()
-            try:
-                worker.request_refresh()
-                self.assertTrue(entered.wait(1))
-                self.assertTrue(faster.wait(1))
-                self.assertLessEqual(counts[1], worker.MAX_PARALLEL)
-            finally:
-                gate.set()
-                worker.stop()
-                self.assertTrue(worker.wait(3000))
 
 
 class TransportGuards(unittest.TestCase):

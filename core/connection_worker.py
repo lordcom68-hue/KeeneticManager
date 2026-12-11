@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
@@ -11,10 +12,11 @@ from core.keenetic_client import (
     ConnectionResult,
     KeeneticClient,
 )
+from core.services.errors import KeeneticAuthenticationError
 from core.services.reachability import ReachabilityTracker
 from core.services.crash_report_service import report_background_exception
 from core.router_action_dispatcher import RouterActionDispatcher
-from core.router_action_models import RouterActionRequest
+from core.router_action_models import RouterActionCancelled, RouterActionRequest
 
 
 class RouterMonitor(QThread):
@@ -142,6 +144,10 @@ class RouterMonitor(QThread):
     OFFLINE_ACTIONS = frozenset(
         {"diagnostic_archive", "clear_diagnostics"}
     )
+    READ_ONLY_ACTIONS = frozenset(
+        {"system_log", "router_self_check", "router_update_check"}
+    )
+    ACTION_MAX_QUEUE_SECONDS = 12.0
 
     def __init__(
         self,
@@ -167,6 +173,8 @@ class RouterMonitor(QThread):
         self._handoff_connection_mode = ""
         self._handoff_deadline = 0.0
         self._active_client: KeeneticClient | None = None
+        self._action_session: object | None = None
+        self._action_session_generation = 0
 
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
@@ -414,6 +422,7 @@ class RouterMonitor(QThread):
                 if result.success:
                     self.complete_expected_handoff()
 
+                self._observe_action_session(client, confirmed=result.success)
                 result = self.apply_reachability_state(
                     result,
                     client,
@@ -470,6 +479,7 @@ class RouterMonitor(QThread):
         finally:
             with self._lock:
                 self._active_client = None
+                self._invalidate_action_session_locked()
             client.close()
             self.monitor_stopped.emit(
                 self.router_id
@@ -740,23 +750,88 @@ class RouterMonitor(QThread):
             None,
         )
 
+    @classmethod
+    def _requires_live_session(cls, action_type: str) -> bool:
+        # New command types are session-bound by default. Local diagnostics and
+        # explicit read-only RCI requests do not share the write lifetime.
+        return action_type not in cls.OFFLINE_ACTIONS | cls.READ_ONLY_ACTIONS
+
+    @staticmethod
+    def _current_action_session(client: KeeneticClient | None) -> object | None:
+        if client is None or not client.connected:
+            return None
+        # Real RCI transport replaces this object on every reauthentication.
+        return getattr(getattr(client, "transport", None), "session", client)
+
+    def _invalidate_action_session_locked(self) -> None:
+        self._action_session = None
+        self._action_session_generation += 1
+
+    def _observe_action_session(self, client: KeeneticClient, *, confirmed: bool) -> None:
+        with self._lock:
+            actual = self._current_action_session(client) if confirmed and self._running else None
+            if actual is not self._action_session:
+                self._invalidate_action_session_locked()
+                self._action_session = actual
+
     def _put_action(
         self,
         action_type: str,
         payload: object,
     ) -> None:
         normalized_type = str(action_type)
-        request = RouterActionRequest(
-            action_type=normalized_type,
-            payload=payload,
+        bound = self._requires_live_session(normalized_type)
+        with self._lock:
+            generation = (
+                self._action_session_generation
+                if bound
+                and self._action_session is not None
+                and self._action_session is self._current_action_session(self._active_client)
+                else None
+            )
+            request = RouterActionRequest(
+                action_type=normalized_type,
+                payload=payload,
+                session_generation=generation,
+                expires_at=(time.monotonic() + self.ACTION_MAX_QUEUE_SECONDS if bound else None),
+            )
+            target_queue = (
+                self._offline_actions
+                if normalized_type in self.OFFLINE_ACTIONS
+                else self._actions
+            )
+            running = self._running
+            if running:
+                target_queue.put(request)
+        if running:
+            self._wake_event.set()
+        else:
+            self._cancel_queued_action(request, "мониторинг уже остановлен")
+
+    def _queued_action_rejection(
+        self, action: RouterActionRequest, client: KeeneticClient,
+    ) -> str | None:
+        with self._lock:
+            if action.session_generation is None:
+                return "на момент запроса не было активной сессии"
+            if not self._running or (
+                action.session_generation != self._action_session_generation
+                or self._action_session is None
+                or self._action_session is not self._current_action_session(client)
+            ):
+                return "сессия роутера завершилась или изменилась"
+            if action.expires_at is None or time.monotonic() >= action.expires_at:
+                return "истёк срок ожидания в очереди"
+        return None
+
+    def _cancel_queued_action(self, action: RouterActionRequest, reason: str) -> None:
+        self.emit_action_failure(
+            action_type=action.action_type,
+            payload=action.payload,
+            error=RouterActionCancelled(
+                f"Команда не отправлена: {reason}. При необходимости повторите действие.",
+            ),
         )
-        target_queue = (
-            self._offline_actions
-            if normalized_type in self.OFFLINE_ACTIONS
-            else self._actions
-        )
-        target_queue.put(request)
-        self._wake_event.set()
 
     def process_actions(
         self,
@@ -772,13 +847,12 @@ class RouterMonitor(QThread):
         refresh_required = False
         action_processed = False
 
-        action_queues = [self._offline_actions]
-        if client.connected:
-            action_queues.append(self._actions)
-
-        for action_queue in action_queues:
-            while self.is_running():
-                if action_queue is self._actions and not client.connected:
+        deferred_read_actions: list[RouterActionRequest] = []
+        for action_queue in (self._offline_actions, self._actions):
+            # Work on this batch only. New GUI requests cannot indefinitely
+            # postpone observation of a dropped connection.
+            for _ in range(action_queue.qsize()):
+                if not self.is_running():
                     break
                 try:
                     action = action_queue.get_nowait()
@@ -787,17 +861,29 @@ class RouterMonitor(QThread):
 
                 action_type = action.action_type
                 payload = action.payload
+                bound = self._requires_live_session(action_type)
+                if bound:
+                    reason = self._queued_action_rejection(action, client)
+                    if reason:
+                        self._cancel_queued_action(action, reason)
+                        continue
+                elif action_queue is self._actions and not client.connected:
+                    deferred_read_actions.append(action)
+                    continue
 
                 action_processed = True
+                transport = getattr(client, "transport", None)
+                no_replay = getattr(transport, "without_automatic_write_replay", None)
                 try:
-                    refresh_required = (
-                        self.process_action(
-                            client=client,
-                            action_type=action_type,
-                            payload=payload,
+                    with (no_replay() if bound and callable(no_replay) else nullcontext()):
+                        refresh_required = (
+                            self.process_action(
+                                client=client,
+                                action_type=action_type,
+                                payload=payload,
+                            )
+                            or refresh_required
                         )
-                        or refresh_required
-                    )
                 except Exception as error:
                     report_background_exception(
                         "router_monitor.action",
@@ -814,7 +900,10 @@ class RouterMonitor(QThread):
                         error=error,
                     )
 
-        if refresh_required and self.is_running():
+        for action in deferred_read_actions:
+            self._actions.put(action)
+
+        if refresh_required and self.is_running() and not self.expected_handoff_mode():
             self.emit_immediate_refresh(client)
 
             # Completion-сигнал обрабатывается GUI-потоком и в
@@ -849,10 +938,15 @@ class RouterMonitor(QThread):
         payload: object,
         error: Exception,
     ) -> None:
-        message = (
-            "Операция не выполнена из-за "
-            f"непредвиденной ошибки: {error}"
-        )
+        if isinstance(error, RouterActionCancelled):
+            message = str(error)
+        elif isinstance(error, KeeneticAuthenticationError):
+            message = (
+                "Сессия завершилась, роутер отклонил запрос. "
+                "Перед повтором проверьте состояние роутера."
+            )
+        else:
+            message = f"Результат операции неизвестен из-за непредвиденной ошибки: {error}"
         self._record_unexpected_failure(
             client,
             action_type,
@@ -1388,6 +1482,7 @@ class RouterMonitor(QThread):
                 ),
             )
 
+        self._observe_action_session(client, confirmed=result.success)
         result = self.apply_reachability_state(
             result,
             client,
@@ -1406,6 +1501,7 @@ class RouterMonitor(QThread):
         active_client: KeeneticClient | None
         with self._lock:
             self._running = False
+            self._invalidate_action_session_locked()
             active_client = self._active_client
         if active_client is not None:
             try:
@@ -1465,6 +1561,7 @@ class RouterMonitor(QThread):
             else max(1.0, float(timeout_seconds))
         )
         with self._lock:
+            self._invalidate_action_session_locked()
             self._handoff_connection_mode = mode
             self._handoff_deadline = time.monotonic() + timeout
             self._authentication_blocked = False
@@ -1520,6 +1617,7 @@ class RouterMonitor(QThread):
     ) -> None:
         with self._lock:
             self.router = dict(router)
+            self._invalidate_action_session_locked()
         self._wake_event.set()
 
     def router_snapshot(self) -> dict[str, Any]:

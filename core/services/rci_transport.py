@@ -4,9 +4,10 @@ import hashlib
 import ipaddress
 import json
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 import requests
@@ -75,6 +76,7 @@ class RciTransport:
         self._state = "idle"
         self._last_recorded_state = "idle"
         self._unsupported_optional_endpoints: set[str] = set()
+        self._write_replay_barriers = 0
 
     @property
     def history_path(self) -> Path:
@@ -500,6 +502,25 @@ class RciTransport:
 
         return {}
 
+    @contextmanager
+    def without_automatic_write_replay(self) -> Iterator[None]:
+        """Never replay requests with possible side effects during a queued write.
+
+        An operation may explicitly reconnect to verify or recover its own
+        result. It does not authorize resending a failed RCI request or any
+        different queued action.
+        """
+        self._write_replay_barriers += 1
+        try:
+            yield
+        finally:
+            self._write_replay_barriers -= 1
+
+    def _invalidate_failed_write(self) -> None:
+        # Keep the known endpoint so an explicitly designed verification step
+        # can reconnect without carrying the old queue's session identity.
+        self.close(clear_target=False)
+
     def request(
         self,
         *,
@@ -521,11 +542,18 @@ class RciTransport:
             return None
 
         url = f"{self.base_url}{path}"
+        method_upper = method.upper()
+        guarded_write = bool(
+            self._write_replay_barriers and method_upper not in {"GET", "HEAD", "OPTIONS"}
+        )
         retry_enabled = (
-            method.upper() == "GET"
+            method_upper == "GET"
             if retry_transient is None
             else bool(retry_transient)
         )
+        if guarded_write:
+            retry_enabled = False
+            allow_reauthentication = False
         max_attempts = 2
         last_error: BaseException | None = None
         last_status: int | None = None
@@ -556,6 +584,8 @@ class RciTransport:
                     error=error,
                     message="Истекло время ожидания RCI.",
                 )
+                if guarded_write:
+                    self._invalidate_failed_write()
 
                 if (
                     retry_enabled
@@ -582,6 +612,8 @@ class RciTransport:
                     error=error,
                     message="Ошибка соединения при RCI-запросе.",
                 )
+                if guarded_write:
+                    self._invalidate_failed_write()
 
                 if (
                     retry_enabled
@@ -608,6 +640,8 @@ class RciTransport:
                     error=error,
                     message="Ошибка выполнения RCI-запроса.",
                 )
+                if guarded_write:
+                    self._invalidate_failed_write()
                 break
 
             last_status = response.status_code
@@ -617,6 +651,8 @@ class RciTransport:
                 self._mark_failure(phase="rci", method=method, endpoint=endpoint,
                                    url=url, attempt=attempt, status_code=last_status,
                                    message=message)
+                if guarded_write:
+                    self._invalidate_failed_write()
                 if required:
                     raise KeeneticConnectionError(message)
                 return None
@@ -633,6 +669,8 @@ class RciTransport:
                     message="Сессия авторизации завершена.",
                 )
 
+                if guarded_write:
+                    self._invalidate_failed_write()
                 if (
                     allow_reauthentication
                     and attempt < max_attempts
@@ -759,6 +797,11 @@ class RciTransport:
                     self._retry_backoff(attempt)
                     continue
 
+                if guarded_write and response.status_code in {408, 502, 503, 504}:
+                    self._invalidate_failed_write()
+                    message += " Результат отправленного запроса неизвестен; проверьте настройки."
+                    if required:
+                        raise KeeneticConnectionError(message)
                 if required:
                     if (
                         response.status_code == 503
@@ -792,6 +835,15 @@ class RciTransport:
             return response
 
         if required:
+            if guarded_write and last_error is not None:
+                prefix = (
+                    "Истекло время ожидания ответа."
+                    if isinstance(last_error, requests.Timeout)
+                    else "Ошибка соединения при запросе RCI."
+                )
+                raise KeeneticConnectionError(
+                    f"{prefix} Результат отправленного запроса неизвестен; проверьте настройки."
+                ) from last_error
             if isinstance(last_error, requests.Timeout):
                 raise KeeneticConnectionError(
                     "Истекло время ожидания ответа."

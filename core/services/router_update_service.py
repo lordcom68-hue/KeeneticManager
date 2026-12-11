@@ -111,6 +111,8 @@ class RouterUpdateService:
             self._record_update_snapshot(payload)
 
         info = self.normalize_status(payload, current_version=current_version)
+        if not info.checking:
+            return True, info.message, info.to_dict()
         message = (
             "Роутер продолжает проверять сервер обновлений. "
             "Повторите проверку через несколько секунд."
@@ -237,7 +239,7 @@ class RouterUpdateService:
                     channel=normalized,
                     stage="list_wait",
                 )
-        else:
+        if self._component_list_continued(stage_payload):
             return OperationResult.rejected_result(
                 "Роутер слишком долго формирует список компонентов. "
                 "Повторите установку позже.",

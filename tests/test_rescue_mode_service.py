@@ -485,7 +485,7 @@ class RescueModeOperationTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][0:3], (44, RESCUER_MODE, True))
 
-    def test_monitor_defers_mode_action_until_session_is_connected(self) -> None:
+    def test_monitor_cancels_mode_requested_without_a_confirmed_session(self) -> None:
         client = FakeClient()
         client.connected = False
         monitor = RouterMonitor(
@@ -507,14 +507,20 @@ class RescueModeOperationTests(unittest.TestCase):
 
         self.assertFalse(processed_offline)
         self.assertEqual(client.log, [])
-        self.assertEqual(events, [])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0:3], (45, MIXED_MODE, False))
+        self.assertIn("Команда не отправлена", events[0][3])
 
         client.connected = True
-        processed_online = monitor.process_actions(client)
-
-        self.assertTrue(processed_online)
+        monitor._active_client = client
+        monitor._observe_action_session(client, confirmed=True)
+        self.assertFalse(monitor.process_actions(client))
+        self.assertEqual(client.log, [])
         self.assertEqual(len(events), 1)
-        self.assertEqual(events[0][0:3], (45, MIXED_MODE, True))
+
+        monitor.request_rescue_mode(MIXED_MODE, context.payload())
+        self.assertTrue(monitor.process_actions(client))
+        self.assertEqual(events[-1][0:3], (45, MIXED_MODE, True))
 
 
 if __name__ == "__main__":

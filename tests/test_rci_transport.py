@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import requests
 
@@ -69,6 +70,48 @@ class RciTransportTests(unittest.TestCase):
             diagnostics=diagnostics,
             history_root=root,
         )
+
+    def test_write_scope_does_not_reauthenticate_or_replay_rejected_post(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transport = self.make_transport(Path(directory))
+            old = FakeSession([FakeResponse(401), FakeResponse(200)])
+            transport.session = old
+            transport.base_url = "https://router.example"
+            transport.connected = True
+            with (
+                transport.without_automatic_write_replay(),
+                patch.object(transport, "reauthenticate") as reauth,
+                self.assertRaises(KeeneticAuthenticationError),
+            ):
+                transport.request(method="POST", path="/rci/", endpoint="test", required=True,
+                                  timeout=1, json_payload=[], retry_transient=True)
+            reauth.assert_not_called()
+            self.assertEqual(len(old.responses), 1)
+            self.assertTrue(old.closed)
+            self.assertFalse(transport.connected)
+
+    def test_write_scope_reports_uncertain_response_and_leaves_read_retry_outside(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transport = self.make_transport(Path(directory))
+            old = FakeSession([requests.Timeout("stub")])
+            transport.session = old
+            transport.base_url = "https://router.example"
+            transport.connected = True
+            with (
+                transport.without_automatic_write_replay(),
+                patch.object(transport, "reauthenticate") as reauth,
+                self.assertRaisesRegex(KeeneticConnectionError, "результат|Результат"),
+            ):
+                transport.request(method="POST", path="/rci/", endpoint="test", required=True,
+                                  timeout=1, json_payload=[], retry_transient=True)
+            reauth.assert_not_called()
+            self.assertFalse(transport.connected)
+            transport.session = FakeSession([FakeResponse(503), FakeResponse(200, {"ready": True})])
+            transport.connected = True
+            with patch.object(transport, "_retry_backoff"):
+                response = transport.request(method="POST", path="/rci/", endpoint="read",
+                                             required=True, timeout=1, retry_transient=True)
+            self.assertEqual(response.json(), {"ready": True})
 
     def test_build_candidates_preserves_expected_order(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

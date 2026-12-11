@@ -9,3 +9,10 @@ class RouterActionRequest:
 
     action_type: str
     payload: object = None
+
+    session_generation: int | None = None
+    expires_at: float | None = None
+
+
+class RouterActionCancelled(RuntimeError):
+    """A command was rejected by the local queue before contacting the router."""
