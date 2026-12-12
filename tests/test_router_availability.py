@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -189,7 +190,7 @@ class AvailabilityStoreTests(unittest.TestCase):
 
     def test_migration_from_280_keeps_old_status_and_does_not_invent_history(self):
         old_path = self.path.with_name("schema-280.sqlite")
-        with sqlite3.connect(old_path) as connection:
+        with closing(sqlite3.connect(old_path)) as connection, connection:
             connection.execute("""
                 CREATE TABLE routers (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
