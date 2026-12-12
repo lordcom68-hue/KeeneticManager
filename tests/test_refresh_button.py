@@ -27,6 +27,18 @@ class RefreshToolButtonTests(unittest.TestCase):
         self.assertEqual(button.glyph_rect(), QRectF(7, 7, 20, 20))
         self.assertEqual(button.text(), "")
 
+    def test_repainting_same_color_reuses_parsed_svg(self) -> None:
+        button = RefreshToolButton()
+        button.setFixedSize(34, 34)
+        color = button.glyph_color()
+        self.assertFalse(button.grab().isNull())
+        renderer = button._renderers[color]
+        self.assertTrue(renderer.isValid())
+        self.assertFalse(button.grab().isNull())
+        self.assertIs(button._renderers[color], renderer)
+        self.assertEqual(len(button._renderers), 1)
+        button.close()
+
     def test_add_glyph_size_is_dpi_independent(self) -> None:
         button = AddToolButton(glyph_size=18)
         button.setFixedSize(34, 34)

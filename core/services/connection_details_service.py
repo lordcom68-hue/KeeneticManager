@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import ipaddress
+from core.network_values import first_ipv6_address
+
 import re
 from typing import Any
 
@@ -930,103 +931,7 @@ class ConnectionDetailsService:
         if link_speed is not None and link_speed > 0:
             connection["link_speed_bps"] = link_speed
 
-    @classmethod
-    def extract_ipv6_address(
-        cls,
-        value: Any,
-    ) -> str | None:
-        """
-        Извлекает только сам IPv6-адрес из строки или
-        вложенной структуры show/interface.
-
-        Булевы значения True/False полностью игнорируются.
-        Глобальный адрес имеет приоритет над link-local.
-        """
-        global_addresses: list[str] = []
-        link_local_addresses: list[str] = []
-
-        def collect(candidate: Any) -> None:
-            if candidate is None or isinstance(candidate, bool):
-                return
-
-            if isinstance(candidate, dict):
-                for key in (
-                    "address",
-                    "ipv6-address",
-                    "ipv6_address",
-                    "global-address",
-                    "global_address",
-                ):
-                    if key in candidate:
-                        collect(candidate.get(key))
-
-                for key, nested in candidate.items():
-                    if key in {
-                        "address",
-                        "ipv6-address",
-                        "ipv6_address",
-                        "global-address",
-                        "global_address",
-                    }:
-                        continue
-                    collect(nested)
-                return
-
-            if isinstance(candidate, (list, tuple, set)):
-                for nested in candidate:
-                    collect(nested)
-                return
-
-            if not isinstance(candidate, str):
-                return
-
-            for part in candidate.replace(
-                "\n",
-                " ",
-            ).replace(
-                ",",
-                " ",
-            ).replace(
-                ";",
-                " ",
-            ).split():
-                address_text = (
-                    part.strip("[]() ")
-                    .split("/", 1)[0]
-                    .split("%", 1)[0]
-                    .strip()
-                )
-
-                try:
-                    address = ipaddress.ip_address(
-                        address_text
-                    )
-                except ValueError:
-                    continue
-
-                if not isinstance(
-                    address,
-                    ipaddress.IPv6Address,
-                ):
-                    continue
-
-                normalized = str(address)
-
-                if address.is_link_local:
-                    if normalized not in link_local_addresses:
-                        link_local_addresses.append(normalized)
-                elif normalized not in global_addresses:
-                    global_addresses.append(normalized)
-
-        collect(value)
-
-        if global_addresses:
-            return global_addresses[0]
-
-        if link_local_addresses:
-            return link_local_addresses[0]
-
-        return None
+    extract_ipv6_address = staticmethod(first_ipv6_address)
 
     @classmethod
     def normalize_connection_detail(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import switch_is_on
+
 import re
 from typing import Any
 
@@ -1888,24 +1890,7 @@ class WifiEngine:
         except (TypeError, ValueError):
             return 0.0
 
-    @staticmethod
-    def _truthy(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-
-        if isinstance(value, (int, float)):
-            return value != 0
-
-        if isinstance(value, str):
-            return value.strip().lower() in {
-                "yes",
-                "true",
-                "1",
-                "on",
-                "enabled",
-            }
-
-        return False
+    _truthy = staticmethod(switch_is_on)
 
     @staticmethod
     def _first_text(

@@ -843,6 +843,30 @@ class WiFiNetworkServiceTests(unittest.TestCase):
             },
         )
 
+    def test_explicit_profile_preflight_reuses_its_interface_mapping(self) -> None:
+        mws_config, mws_runtime, interfaces = self._logical_fixture()
+        rows = {
+            interface: {"id": interface, "type": "AccessPoint", "ssid": "Keenetic8", "state": "up"}
+            for interface in interfaces
+        }
+        service = WiFiNetworkService(
+            FakeClient(config=rows, runtime=rows, mws_config=mws_config, mws_runtime=mws_runtime)
+        )
+        mapping = Mock(wraps=service.configured_logical_profile_interfaces)
+        service.configured_logical_profile_interfaces = mapping
+        apply = Mock(return_value=(True, "applied in test", {}))
+        service._apply_network_settings = apply
+
+        result = service.update_network(
+            interfaces,
+            {"ssid": "Keenetic9", "mws_profile_id": "DEFAULT__"},
+        )
+
+        self.assertTrue(result[0], result[1])
+        mapping.assert_called_once()
+        self.assertEqual(apply.call_args.kwargs["profile_id"], "DEFAULT__")
+        self.assertEqual(apply.call_args.kwargs["interfaces"], interfaces)
+
     def test_rename_restores_access_points_dropped_by_mws_update(
         self,
     ) -> None:
@@ -4749,15 +4773,28 @@ class SourceBoundaryTests(unittest.TestCase):
         service_source = service_path.read_text(encoding="utf-8")
         read_source = read_path.read_text(encoding="utf-8")
 
-        self.assertIn(
-            "class WiFiNetworkService(WifiNetworkReadMixin):",
-            service_source,
-        )
+        for mixin in (
+            "WifiNetworkReadMixin",
+            "WifiLegacyMutationMixin",
+            "WifiNetworkVerificationMixin",
+            "WifiNetworkApplyMixin",
+            "WifiNetworkPreflightMixin",
+        ):
+            self.assertIn(mixin, {base.__name__ for base in WiFiNetworkService.__bases__})
+        owners = {
+            "build_networks": "wifi_network_read_service",
+            "_create_legacy_network": "wifi_legacy_mutations",
+            "verify_logical_network": "wifi_network_verification",
+            "_rollback_network_update": "wifi_network_apply",
+            "_read_update_target": "wifi_network_preflight",
+        }
+        for method, module in owners.items():
+            self.assertTrue(getattr(WiFiNetworkService, method).__module__.endswith("." + module))
         self.assertNotIn("def build_networks(", service_source)
         self.assertIn("class WifiNetworkReadMixin:", read_source)
         self.assertIn("def build_networks(", read_source)
         self.assertIn("def _reconcile_logical_networks(", read_source)
-        self.assertLess(len(service_source.splitlines()), 4000)
+        self.assertLess(len(service_source.splitlines()), 1700)
         self.assertGreater(len(read_source.splitlines()), 1400)
         self.assertTrue(models_path.is_file())
 
@@ -4863,16 +4900,18 @@ class SourceBoundaryTests(unittest.TestCase):
         self.assertIn('"mws:" + profile_id.casefold()', monitoring_source)
 
     def test_main_window_routes_wifi_state_and_delete_to_mws(self) -> None:
-        source = (
+        controllers = (
             Path(__file__).resolve().parents[1]
             / "ui"
-            / "main_window.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("request_set_wifi_network_enabled(", source)
-        self.assertIn("request_delete_wifi_network(dict(network))", source)
-        self.assertIn('network.get("mws_profile_id")', source)
-        self.assertIn("if not interfaces and not profile_id:", source)
-        self.assertIn("Профиль MWS:", source)
+            / "controllers"
+        )
+        state_source = (controllers / "router_interface_actions_controller.py").read_text(encoding="utf-8")
+        wifi_source = (controllers / "router_wifi_actions_controller.py").read_text(encoding="utf-8")
+        self.assertIn("request_set_wifi_network_enabled(", state_source)
+        self.assertIn("request_delete_wifi_network(dict(network))", wifi_source)
+        self.assertIn('network.get("mws_profile_id")', state_source)
+        self.assertIn("if not interfaces and not profile_id:", wifi_source)
+        self.assertIn("Профиль MWS:", wifi_source)
 
     def test_monitoring_card_exports_delete_signal(self) -> None:
         source = (

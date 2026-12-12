@@ -1,0 +1,10 @@
+{
+  "profile_id": "private-preview-portable",
+  "storage_namespace": "KeeneticManager-Preview-Portable",
+  "settings_organization": "KeeneticManagerPreviewPortable",
+  "settings_application": "KeeneticManager-Preview-Portable",
+  "router_credential_service": "KeeneticManager.Preview.Portable.Router.Admin",
+  "smb_credential_service": "KeeneticManager.Preview.Portable.SMB",
+  "legacy_router_credential_services": [],
+  "legacy_smb_credential_services": []
+}

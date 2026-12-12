@@ -1,0 +1,40 @@
+Keenetic Manager @VERSION@: third-party components bundled with the Windows Preview.
+
+CPython 3.14.11 x64 embeddable distribution is from Python.org, PSF License.
+See runtime/LICENSE.txt; sources and downloads:
+https://www.python.org/downloads/release/python-31411/
+Embedded archive SHA-256: 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964
+
+Qt and Qt for Python (PySide6 and Shiboken6) @QT_VERSION@ are unmodified shared
+libraries from upstream Windows packages. This bundle uses the LGPL option
+where available; copyright notices and license files from the wheels are in
+runtime/Lib/site-packages/*.dist-info. LGPL-3.0.txt and GPL-3.0.txt are supplied
+in this directory. Exact-version corresponding sources and build files:
+
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-@QT_VERSION@-src/pyside-setup-everywhere-src-@QT_VERSION@.tar.xz
+https://download.qt.io/official_releases/qt/@QT_SERIES@/@QT_VERSION@/submodules/qtbase-everywhere-src-@QT_VERSION@.tar.xz
+https://download.qt.io/official_releases/qt/@QT_SERIES@/@QT_VERSION@/submodules/qtsvg-everywhere-src-@QT_VERSION@.tar.xz
+https://download.qt.io/official_releases/qt/@QT_SERIES@/@QT_VERSION@/submodules/qtimageformats-everywhere-src-@QT_VERSION@.tar.xz
+
+Qt runtime DLLs and Windows plugins are separate from the application and
+can be replaced with compatible rebuilt versions in runtime/Lib/site-packages/
+PySide6, and bindings in PySide6 and shiboken6. Keep ABI-compatible components
+together. For a local test, stop the application, replace files in an extracted
+portable copy, then start KeeneticManager.exe. The launcher does not verify
+the libraries' signatures or prevent modification and reverse engineering for
+debugging such replacements. Further source information:
+https://doc.qt.io/qt-6/licenses-used-in-qt.html
+Software OpenGL fallback opengl32sw.dll is Mesa llvmpipe. See
+LLVM-NOTICES.txt and LLVMPIPE-NOTICES.txt, with upstream attributions.
+
+The packages requests, certifi, charset-normalizer, idna, urllib3, keyring,
+jaraco classes/context/functools, more-itertools, pywin32-ctypes, smbprotocol,
+cryptography, cffi, pycparser, pyspnego and sspilib retain their upstream
+licenses and notices in their *.dist-info directories. Microsoft runtime
+components are unmodified copies supplied by the Python and Qt distributions.
+
+Setup.exe is generated using NSIS. See NSIS-COPYRIGHT.txt and the NSIS sources:
+https://sources.debian.org/src/nsis/3.11-1/
+https://nsis.sourceforge.io/License
+
+Keenetic Manager is not an official Keenetic, Qt, Python or Microsoft product.

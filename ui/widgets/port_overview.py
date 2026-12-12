@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style, surface_color
 from typing import Any
 
 from PySide6.QtCore import (
@@ -226,9 +227,9 @@ class PortGlyph(QWidget):
         if not self._hovered:
             return
 
-        fill = QColor("#334155")
+        fill = surface_color("#334155")
         fill.setAlpha(92)
-        border = QColor("#64748b")
+        border = surface_color("#64748b")
         border.setAlpha(105)
         painter.setBrush(fill)
         painter.setPen(QPen(border, 0.9))
@@ -245,7 +246,7 @@ class PortGlyph(QWidget):
         connected: bool,
         enabled: bool,
     ) -> None:
-        color = QColor(
+        color = surface_color(
             "#34d399"
             if connected and enabled
             else "#64748b"
@@ -293,10 +294,10 @@ class PortGlyph(QWidget):
         kind: str,
         role: str,
     ) -> None:
-        painter.setPen(QColor("#ffffff"))
+        painter.setPen(surface_color("#ffffff", light="#23323b"))
 
         name_font = QFont()
-        name_font.setPointSize(7)
+        name_font.setPixelSize(11)
         painter.setFont(name_font)
 
         short_name = self._short_name(
@@ -306,15 +307,15 @@ class PortGlyph(QWidget):
             str(self._port.get("label") or "0"),
         )
         painter.drawText(
-            QRectF(1, 39, 52, 11),
+            QRectF(1, 38, 52, 15),
             Qt.AlignmentFlag.AlignCenter,
             short_name,
         )
 
         speed_font = QFont()
-        speed_font.setPointSizeF(6.2)
+        speed_font.setPixelSize(9)
         painter.setFont(speed_font)
-        painter.setPen(QColor("#dbe5ef"))
+        painter.setPen(surface_color("#dbe5ef", light="#435663"))
 
         speed = self._speed_text()
 
@@ -322,7 +323,7 @@ class PortGlyph(QWidget):
             speed = "—"
 
         painter.drawText(
-            QRectF(0, 55, 54, 11),
+            QRectF(0, 53, 54, 15),
             Qt.AlignmentFlag.AlignCenter,
             speed,
         )
@@ -494,7 +495,7 @@ class PortOverview(QWidget):
             340,
             72,
         )
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QWidget#portOverview {
                 background: transparent;

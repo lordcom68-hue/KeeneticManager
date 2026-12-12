@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import web_mode
 from PySide6.QtCore import QByteArray, QRectF
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -20,22 +21,32 @@ _REFRESH_PATH = (
 )
 
 
-class RefreshToolButton(QToolButton):
-    """DPI-независимая кнопка с плоской иконкой обновления."""
+class _GlyphToolButton(QToolButton):
+    DEFAULT_SIZE = 20
 
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        glyph_size: int = 20,
-    ) -> None:
+    def __init__(self, parent: QWidget | None = None, *, glyph_size: int | None = None) -> None:
         super().__init__(parent)
-        self._glyph_size = max(14, int(glyph_size))
+        self._glyph_size = max(14, int(self.DEFAULT_SIZE if glyph_size is None else glyph_size))
         self.setText("")
 
     @property
     def glyph_size(self) -> int:
         return self._glyph_size
+
+    def glyph_color(self) -> str:
+        if not self.isEnabled():
+            return "#64748b"
+        if self.underMouse() or self.hasFocus():
+            return "#005f90" if web_mode() else "#ffffff"
+        return "#0078ae" if web_mode() else "#cbd5e1"
+
+
+class RefreshToolButton(_GlyphToolButton):
+    """DPI-независимая кнопка с плоской иконкой обновления."""
+
+    def __init__(self, parent: QWidget | None = None, *, glyph_size: int = 20) -> None:
+        super().__init__(parent, glyph_size=glyph_size)
+        self._renderers: dict[str, QSvgRenderer] = {}
 
     def glyph_rect(self) -> QRectF:
         size = float(
@@ -51,50 +62,28 @@ class RefreshToolButton(QToolButton):
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         # Базовый класс рисует фон, рамку, hover и pressed-состояния.
         super().paintEvent(event)
-        if not self.isEnabled():
-            color = "#64748b"
-        elif self.underMouse() or self.hasFocus():
-            color = "#ffffff"
-        else:
-            color = "#cbd5e1"
-
-        svg = (
-            '<svg xmlns="http://www.w3.org/2000/svg" '
-            'viewBox="0 0 21 21">'
-            f'<path fill="{color}" d="{_REFRESH_PATH}"/>'
-            "</svg>"
-        )
-        renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+        color = self.glyph_color()
+        renderer = self._renderers.get(color)
+        if renderer is None:
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21">'
+                f'<path fill="{color}" d="{_REFRESH_PATH}"/>'
+                "</svg>"
+            )
+            renderer = self._renderers[color] = QSvgRenderer(QByteArray(svg.encode()), self)
         painter = QPainter(self)
         renderer.render(painter, self.glyph_rect())
         painter.end()
 
 
-class AddToolButton(QToolButton):
+class AddToolButton(_GlyphToolButton):
     """DPI-независимая кнопка добавления с плоским знаком плюс."""
 
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        glyph_size: int = 18,
-    ) -> None:
-        super().__init__(parent)
-        self._glyph_size = max(14, int(glyph_size))
-        self.setText("")
-
-    @property
-    def glyph_size(self) -> int:
-        return self._glyph_size
+    DEFAULT_SIZE = 18
 
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().paintEvent(event)
-        if not self.isEnabled():
-            color = QColor("#64748b")
-        elif self.underMouse() or self.hasFocus():
-            color = QColor("#ffffff")
-        else:
-            color = QColor("#cbd5e1")
+        color = QColor(self.glyph_color())
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)

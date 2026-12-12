@@ -5,17 +5,31 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
+
+import requests
 
 from core.connection_worker import RouterMonitor
 from core.router_action_models import RouterActionRequest
 from core.services.operation_result import OperationResult
+from core.services.rci_transport import RciTransport
 
 
 class RouterActionDispatchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.monitor = RouterMonitor({"id": 41})
 
+    def bind_client(self):
+        client = SimpleNamespace(
+            connected=True,
+            transport=SimpleNamespace(session=object()),
+        )
+        self.monitor._active_client = client
+        self.monitor._observe_action_session(client, confirmed=True)
+        return client
+
     def test_public_requests_enqueue_typed_action_model(self) -> None:
+        self.bind_client()
         self.monitor.request_interface_state("GigabitEthernet0/2", False)
 
         action = self.monitor._actions.get_nowait()
@@ -23,6 +37,122 @@ class RouterActionDispatchTests(unittest.TestCase):
         self.assertIsInstance(action, RouterActionRequest)
         self.assertEqual(action.action_type, "interface_state")
         self.assertEqual(action.payload, ("GigabitEthernet0/2", False))
+        self.assertIsNotNone(action.session_generation)
+        self.assertIsNotNone(action.expires_at)
+
+    def test_queued_action_is_cancelled_after_observed_disconnect(self) -> None:
+        client = self.bind_client()
+        failures = []
+        self.monitor.interface_action_completed.connect(lambda *result: failures.append(result))
+        with patch.object(self.monitor, "process_action") as execute:
+            self.monitor.request_interface_state("GigabitEthernet0/2", False)
+            client.connected = False
+            self.assertFalse(self.monitor.process_actions(client))
+            client.connected = True
+            client.transport.session = object()
+            self.monitor._observe_action_session(client, confirmed=True)
+            self.assertFalse(self.monitor.process_actions(client))
+            execute.assert_not_called()
+        self.assertEqual([item[:3] for item in failures], [(41, "GigabitEthernet0/2", False)])
+        self.assertIn("Команда не отправлена", failures[0][3])
+
+    def test_another_session_rejects_old_write_but_accepts_fresh_confirmation(self) -> None:
+        client = self.bind_client()
+        failures = []
+        self.monitor.interface_action_completed.connect(lambda *result: failures.append(result))
+        self.monitor.request_interface_state("GigabitEthernet0/2", False)
+        client.transport.session = object()
+        self.monitor._observe_action_session(client, confirmed=True)
+        self.monitor.request_interface_state("GigabitEthernet0/2", True)
+        with patch.object(self.monitor, "process_action", return_value=False) as execute:
+            self.assertTrue(self.monitor.process_actions(client))
+        execute.assert_called_once_with(
+            client=client, action_type="interface_state", payload=("GigabitEthernet0/2", True),
+        )
+        self.assertIn("сессия роутера завершилась или изменилась", failures[0][3])
+
+    def test_expired_write_is_not_sent_even_in_same_session(self) -> None:
+        client = self.bind_client()
+        failures = []
+        self.monitor.interface_action_completed.connect(lambda *result: failures.append(result))
+        with patch("core.connection_worker.time.monotonic", return_value=5.0):
+            self.monitor.request_interface_state("GigabitEthernet0/2", False)
+        with (
+            patch("core.connection_worker.time.monotonic", return_value=50.0),
+            patch.object(self.monitor, "process_action") as execute,
+        ):
+            self.assertFalse(self.monitor.process_actions(client))
+        execute.assert_not_called()
+        self.assertIn("истёк срок ожидания", failures[0][3])
+
+    def test_handoff_leaves_local_diagnostics_and_cancels_next_write(self) -> None:
+        client = self.bind_client()
+        client.close = lambda: setattr(client, "connected", False)
+        events = []
+        self.monitor.interface_action_completed.connect(lambda *result: events.append(result))
+        self.monitor.request_interface_state("GigabitEthernet0/2", False)
+        self.monitor.begin_expected_handoff(client, "auto")
+        self.monitor.request_clear_diagnostics()
+        with patch.object(self.monitor, "process_action", return_value=False) as execute:
+            self.assertTrue(self.monitor.process_actions(client))
+        execute.assert_called_once_with(client=client, action_type="clear_diagnostics", payload=None)
+        self.assertFalse(events[0][2])
+        self.assertIn("Команда не отправлена", events[0][3])
+
+    def test_queued_second_write_is_cancelled_after_real_transport_loses_session(self) -> None:
+        transport = RciTransport(username="admin", password="demo", persist_history=False)
+        expired = requests.Response()
+        expired.status_code = 401
+        expired._content = b""
+        connection = Mock()
+        connection.request.side_effect = [expired, AssertionError("must not replay the write")]
+        transport.session = connection
+        transport.base_url = "https://example.invalid"
+        transport.connected = True
+        client = SimpleNamespace(connected=True, transport=transport)
+
+        def change(*, interface_id, enabled):
+            transport.request(method="POST", path="/rci/", endpoint="test",
+                              required=True, timeout=1, json_payload=[])
+
+        client.set_interface_enabled = change
+        self.monitor._active_client = client
+        self.monitor._observe_action_session(client, confirmed=True)
+        failures = []
+        self.monitor.interface_action_completed.connect(lambda *result: failures.append(result))
+        self.monitor.request_interface_state("GigabitEthernet0/2", False)
+        self.monitor.request_interface_state("GigabitEthernet0/3", False)
+
+        with (
+            patch.object(transport, "reauthenticate") as reauth,
+            patch("core.connection_worker.report_background_exception"),
+        ):
+            self.assertTrue(self.monitor.process_actions(client))
+
+        reauth.assert_not_called()
+        connection.request.assert_called_once()
+        self.assertIn("роутер отклонил запрос", failures[0][3])
+        self.assertIn("Команда не отправлена", failures[1][3])
+
+    def test_pending_refresh_does_not_interrupt_a_later_expected_handoff(self) -> None:
+        client = self.bind_client()
+        client.close = lambda: setattr(client, "connected", False)
+        self.monitor.request_interface_state("GigabitEthernet0/2", False)
+        self.monitor.request_interface_state("GigabitEthernet0/3", False)
+
+        def execute(**kwargs):
+            if kwargs["payload"][0] == "GigabitEthernet0/2":
+                return True
+            self.monitor.begin_expected_handoff(client, "keendns")
+            return False
+
+        with (
+            patch.object(self.monitor, "process_action", side_effect=execute),
+            patch.object(self.monitor, "emit_immediate_refresh") as refresh,
+        ):
+            self.assertTrue(self.monitor.process_actions(client))
+        refresh.assert_not_called()
+        self.assertEqual(self.monitor.expected_handoff_mode(), "keendns")
 
     def test_wired_delete_actions_preserve_service_and_signal_contract(self) -> None:
         calls: list[tuple[str, str]] = []

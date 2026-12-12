@@ -1,25 +1,23 @@
 from __future__ import annotations
 
-import ipaddress
 import logging
-import os
 import shutil
+import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from PySide6.QtCore import (
-    QSettings,
-    Qt,
-    QUrl,
-)
-from PySide6.QtGui import (
-    QDesktopServices,
-)
+from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QDialog,
     QFileDialog,
@@ -29,6 +27,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -43,17 +42,22 @@ from core.app_profile import (
     SETTINGS_ORGANIZATION,
     SMB_CREDENTIAL_SERVICE,
 )
-
+from core.services.smb_file_service import (
+    Parts,
+    SmbCancelled,
+    SmbEntry,
+    SmbJobControl,
+    SmbSession,
+    SmbShare,
+    is_local_host,
+    valid_name,
+)
 from ui.message_boxes import ask_yes_no
 
 try:
     import smbclient
-    from smbclient import (
-        ClientConfig,
-    )
 except ImportError:
     smbclient = None
-    ClientConfig = None
 
 try:
     import keyring
@@ -66,32 +70,40 @@ class _SmbShutdownFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage().lower()
-        return not (
-            "wsaeshutdown" in message
-            and "treating as eof" in message
-        )
+        return not ("wsaeshutdown" in message and "treating as eof" in message)
 
 
-logging.getLogger("smbprotocol").addFilter(
-    _SmbShutdownFilter()
-)
+logging.getLogger("smbprotocol").addFilter(_SmbShutdownFilter())
 
 
 @dataclass(slots=True)
-class SmbEntry:
-    name: str
-    is_dir: bool
-    size: int
-    modified: float | None
+class _Job:
+    control: SmbJobControl
+    results: SimpleQueue
+    on_success: Callable[[Any], None]
+    error_title: str
+    cancellable: bool
+    changes_files: bool
+
+
+def _run_in_background(
+    operation: Callable[[SmbJobControl], Any],
+    control: SmbJobControl,
+    results: SimpleQueue,
+) -> None:
+    # The worker owns no QWidget. A dialog can be closed without waiting for a
+    # blocked network call; cancellation prevents a new transfer finalization.
+    try:
+        control.check()
+        result = operation(control)
+    except Exception as error:
+        results.put((None, error))
+    else:
+        results.put((result, None))
 
 
 class SmbFileManagerDialog(QDialog):
-    """
-    Встроенный локальный SMB-файловый менеджер.
-
-    Работает напрямую через smbprotocol/smbclient и не создаёт
-    Windows-сессии командой `net use`.
-    """
+    """Локальный SMB-файловый менеджер (без системной сессии `net use`)."""
 
     def __init__(
         self,
@@ -102,1308 +114,639 @@ class SmbFileManagerDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-
-        self.router_id = router_id
         self.host = self._normalize_host(host)
-        self.device = dict(device or {})
         self.settings = QSettings(
-            SETTINGS_ORGANIZATION,
-            f"{SETTINGS_APPLICATION}.UsbSmbFileManager",
+            SETTINGS_ORGANIZATION, f"{SETTINGS_APPLICATION}.UsbSmbFileManager",
         )
-
-        self.share_name = ""
-        self.current_parts: list[str] = []
-        self.connected = False
-        self._password = ""
-        self._username = ""
+        self.profile_key = f"router/{router_id}/smb"
+        self.credential_account = f"router-{router_id}"
+        self._share: SmbShare | None = None
+        self.current_parts: Parts = ()
         self._entries: list[SmbEntry] = []
+        self._saved_share = ""
+        self._saved_parts: Parts = ()
+        self._job: _Job | None = None
+        self._closed = False
+        self._job_timer = QTimer(self)
+        self._job_timer.setInterval(40)
+        self._job_timer.timeout.connect(self._poll_job)
+        QApplication.instance().aboutToQuit.connect(self._stop_jobs_on_exit)
 
-        self.profile_key = f"router/{self.router_id}/smb"
-        self.credential_service = SMB_CREDENTIAL_SERVICE
-        self.credential_account = f"router-{self.router_id}"
-
-        self.setWindowTitle(
-            "USB-накопитель — локальный SMB"
-        )
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("USB-накопитель — локальный SMB")
         self.resize(980, 650)
         self.setMinimumSize(760, 500)
-
         self._create_interface()
-        self._load_settings()
-        self._set_connected(False)
+        self._load_settings(device or {})
+        self._update_action_buttons()
 
-    # ---------------------------------------------------------
-    # UI
-    # ---------------------------------------------------------
+    @property
+    def connected(self) -> bool:
+        return self._share is not None
 
     def _create_interface(self) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(10)
-
         form_widget = QWidget(self)
         form = QFormLayout(form_widget)
         form.setContentsMargins(0, 0, 0, 0)
 
         self.host_edit = QLineEdit(self.host)
         self.host_edit.setReadOnly(True)
-
         self.share_edit = QLineEdit()
-        self.share_edit.setPlaceholderText(
-            "Например: USB или имя накопителя"
-        )
-
+        self.share_edit.setPlaceholderText("Например: USB или имя накопителя")
         self.username_edit = QLineEdit()
-        self.username_edit.setPlaceholderText(
-            "Пусто — гостевой доступ"
-        )
-
+        self.username_edit.setPlaceholderText("Пусто — гостевой доступ")
         self.password_edit = QLineEdit()
-        self.password_edit.setEchoMode(
-            QLineEdit.EchoMode.Password
-        )
-        self.password_edit.setPlaceholderText(
-            "Пароль"
-        )
-
-        self.remember_password_checkbox = QCheckBox(
-            "Запомнить пароль для этого роутера"
-        )
-        self.remember_password_checkbox.setEnabled(
-            keyring is not None
-        )
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("Пароль")
+        self.remember_password_checkbox = QCheckBox("Запомнить пароль для этого роутера")
         self.remember_password_checkbox.setToolTip(
-            (
-                "Пароль будет сохранён в Windows "
-                "Credential Manager."
-            )
-            if keyring is not None
-            else (
-                "Установите пакет keyring, чтобы "
-                "безопасно сохранять пароль."
-            )
+            "Пароль будет сохранён в Windows Credential Manager."
+            if keyring is not None else "Установите пакет keyring, чтобы безопасно сохранять пароль."
         )
-
-        form.addRow(
-            "Локальный адрес:",
-            self.host_edit,
-        )
-        form.addRow(
-            "Общий ресурс:",
-            self.share_edit,
-        )
-        form.addRow(
-            "Пользователь:",
-            self.username_edit,
-        )
-        form.addRow(
-            "Пароль:",
-            self.password_edit,
-        )
-        form.addRow(
-            "",
-            self.remember_password_checkbox,
-        )
+        form.addRow("Локальный адрес:", self.host_edit)
+        form.addRow("Общий ресурс:", self.share_edit)
+        form.addRow("Пользователь:", self.username_edit)
+        form.addRow("Пароль:", self.password_edit)
+        form.addRow("", self.remember_password_checkbox)
 
         toolbar = QHBoxLayout()
-
-        self.connect_button = QPushButton(
-            "Подключить"
-        )
+        self.connect_button = QPushButton("Подключить")
         self.up_button = QPushButton("Вверх")
-        self.refresh_button = QPushButton(
-            "Обновить"
-        )
-        self.new_folder_button = QPushButton(
-            "Новая папка"
-        )
-        self.upload_button = QPushButton(
-            "Загрузить"
-        )
-        self.download_button = QPushButton(
-            "Скачать"
-        )
-        self.rename_button = QPushButton(
-            "Переименовать"
-        )
-        self.delete_button = QPushButton(
-            "Удалить"
-        )
+        self.refresh_button = QPushButton("Обновить")
+        self.new_folder_button = QPushButton("Новая папка")
+        self.upload_button = QPushButton("Загрузить")
+        self.download_button = QPushButton("Скачать")
+        self.rename_button = QPushButton("Переименовать")
+        self.delete_button = QPushButton("Удалить")
         self.connect_button.setObjectName("primaryButton")
         self.delete_button.setObjectName("dangerButton")
 
-        for button in (
-            self.connect_button,
-            self.up_button,
-            self.refresh_button,
-            self.new_folder_button,
-            self.upload_button,
-            self.download_button,
-            self.rename_button,
-            self.delete_button,
+        for widget, action in (
+            (self.connect_button, self.connect_share), (self.up_button, self.go_up),
+            (self.refresh_button, self.refresh), (self.new_folder_button, self.create_folder),
+            (self.upload_button, self.upload_files), (self.download_button, self.download_selected),
+            (self.rename_button, self.rename_selected), (self.delete_button, self.delete_selected),
         ):
-            toolbar.addWidget(button)
-
+            toolbar.addWidget(widget)
+            widget.clicked.connect(action)
         toolbar.addStretch()
 
-        self.path_label = QLabel(
-            "Не подключено"
-        )
-        self.path_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-
+        self.path_label = QLabel("Не подключено")
+        self.path_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.table = QTableWidget(0, 4, self)
-        self.table.setHorizontalHeaderLabels(
-            [
-                "Имя",
-                "Тип",
-                "Размер",
-                "Изменён",
-            ]
-        )
-        self.table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.table.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
+        self.table.setHorizontalHeaderLabels(["Имя", "Тип", "Размер", "Изменён"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.setSortingEnabled(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.setColumnWidth(0, 470)
-        self.table.setColumnWidth(1, 100)
-        self.table.setColumnWidth(2, 130)
-        self.table.setColumnWidth(3, 180)
+        for column, width in enumerate((435, 155, 130, 165)):
+            self.table.setColumnWidth(column, width)
+        self.table.cellDoubleClicked.connect(self.open_row)
+        self.table.itemSelectionChanged.connect(self._update_action_buttons)
+
+        self.status_label = QLabel()
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setWordWrap(True)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setAccessibleName("Ход операции SMB")
+        self.cancel_button = QPushButton("Отменить")
+        self.cancel_button.setToolTip(
+            "Отмена после завершения текущего запроса. Уже сохранённые файлы останутся.",
+        )
+        self.cancel_button.clicked.connect(self._cancel_job)
+        progress = QHBoxLayout()
+        progress.addWidget(self.status_label, 1)
+        progress.addWidget(self.progress_bar)
+        progress.addWidget(self.cancel_button)
 
         root.addWidget(form_widget)
         root.addLayout(toolbar)
         root.addWidget(self.path_label)
         root.addWidget(self.table, 1)
+        root.addLayout(progress)
 
-        self.connect_button.clicked.connect(
-            self.connect_share
-        )
-        self.up_button.clicked.connect(
-            self.go_up
-        )
-        self.refresh_button.clicked.connect(
-            self.refresh
-        )
-        self.new_folder_button.clicked.connect(
-            self.create_folder
-        )
-        self.upload_button.clicked.connect(
-            self.upload_files
-        )
-        self.download_button.clicked.connect(
-            self.download_selected
-        )
-        self.rename_button.clicked.connect(
-            self.rename_selected
-        )
-        self.delete_button.clicked.connect(
-            self.delete_selected
-        )
-        self.table.cellDoubleClicked.connect(
-            self.open_row
-        )
-        self.table.itemSelectionChanged.connect(
-            self._update_action_buttons
-        )
-
-    def _load_settings(self) -> None:
-        saved_share = self.settings.value(
-            f"{self.profile_key}/share",
-            "",
-            str,
-        )
-        saved_username = self.settings.value(
-            f"{self.profile_key}/username",
-            "",
-            str,
-        )
-        saved_host = self.settings.value(
-            f"{self.profile_key}/host",
-            "",
-            str,
-        )
-        saved_path = self.settings.value(
-            f"{self.profile_key}/last_path",
-            "",
-            str,
-        )
-
-        detected_share = str(
-            self.device.get("share_name")
-            or self.device.get("share")
-            or ""
-        ).strip()
-
-        self.share_edit.setText(
-            detected_share or saved_share
-        )
-        self.username_edit.setText(
-            saved_username
-        )
-
-        if (
-            saved_host
-            and self._is_local_host(saved_host)
-        ):
-            self.host = saved_host
-            self.host_edit.setText(saved_host)
-
-        self.current_parts = [
-            part
-            for part in str(saved_path).split("\\")
-            if part
-        ]
-
+    def _load_settings(self, device: dict[str, Any]) -> None:
+        saved_share = self.settings.value(f"{self.profile_key}/share", "", str)
+        saved_host = self.settings.value(f"{self.profile_key}/host", "", str)
+        detected_share = str(device.get("share_name") or device.get("share") or "").strip()
+        self.share_edit.setText(detected_share or saved_share)
+        # A changed router address must not reopen a path or reuse a password
+        # belonging to the previously configured host.
+        if saved_host and self._normalize_host(saved_host).lower() != self.host.lower():
+            return
+        self.username_edit.setText(self.settings.value(f"{self.profile_key}/username", "", str))
+        self._saved_share = saved_share
+        saved_parts = tuple(filter(None, self.settings.value(
+            f"{self.profile_key}/last_path", "", str,
+        ).split("\\")))
+        if all(valid_name(part) for part in saved_parts):
+            self._saved_parts = saved_parts
         self._load_saved_password()
 
     def _load_saved_password(self) -> None:
         if keyring is None:
             return
-
         try:
-            password = keyring.get_password(
-                self.credential_service,
-                self.credential_account,
-            )
+            password = keyring.get_password(SMB_CREDENTIAL_SERVICE, self.credential_account)
             if not password:
                 for service in LEGACY_SMB_CREDENTIAL_SERVICES:
-                    password = keyring.get_password(
-                        service,
-                        self.credential_account,
-                    )
+                    password = keyring.get_password(service, self.credential_account)
                     if password:
-                        keyring.set_password(
-                            self.credential_service,
-                            self.credential_account,
-                            password,
-                        )
+                        keyring.set_password(SMB_CREDENTIAL_SERVICE, self.credential_account, password)
                         break
         except Exception:
             password = None
-
         if password:
             self.password_edit.setText(password)
-            self.remember_password_checkbox.setChecked(
-                True
-            )
+            self.remember_password_checkbox.setChecked(True)
 
-    def _save_profile(
-        self,
-        *,
-        share: str,
-        username: str,
-        password: str,
-    ) -> None:
-        self.settings.setValue(
-            f"{self.profile_key}/share",
-            share,
-        )
-        self.settings.setValue(
-            f"{self.profile_key}/username",
-            username,
-        )
-        self.settings.setValue(
-            f"{self.profile_key}/host",
-            self.host,
-        )
-        self._save_last_path()
-
+    def _save_profile(self, share: SmbShare) -> None:
+        self.settings.setValue(f"{self.profile_key}/share", share.name)
+        self.settings.setValue(f"{self.profile_key}/username", share.username)
+        self.settings.setValue(f"{self.profile_key}/host", share.host)
         if keyring is None:
             return
-
-        try:
-            if (
-                self.remember_password_checkbox.isChecked()
-                and password
-            ):
-                keyring.set_password(
-                    self.credential_service,
-                    self.credential_account,
-                    password,
-                )
-            else:
+        if self.remember_password_checkbox.isChecked() and share.password:
+            try:
+                keyring.set_password(SMB_CREDENTIAL_SERVICE, self.credential_account, share.password)
+            except Exception:
+                QMessageBox.warning(self, "Не удалось сохранить пароль", "Хранилище паролей недоступно.")
+        else:
+            for service in (SMB_CREDENTIAL_SERVICE, *LEGACY_SMB_CREDENTIAL_SERVICES):
                 try:
-                    for service in (
-                        self.credential_service,
-                        *LEGACY_SMB_CREDENTIAL_SERVICES,
-                    ):
-                        try:
-                            keyring.delete_password(
-                                service,
-                                self.credential_account,
-                            )
-                        except Exception:
-                            continue
+                    keyring.delete_password(service, self.credential_account)
                 except Exception:
                     pass
-        except Exception as error:
-            QMessageBox.warning(
-                self,
-                "Не удалось сохранить пароль",
-                str(error),
-            )
 
-    def _save_last_path(self) -> None:
-        self.settings.setValue(
-            f"{self.profile_key}/last_path",
-            "\\".join(self.current_parts),
-        )
+    def _ready(self) -> bool:
+        return self._job is None and not self._closed
 
-    # ---------------------------------------------------------
-    # Connection
-    # ---------------------------------------------------------
-
-    def connect_share(self) -> None:
-        if smbclient is None:
-            QMessageBox.critical(
-                self,
-                "Не установлена SMB-библиотека",
-                (
-                    "Установите пакет smbprotocol:\n\n"
-                    "python -m pip install smbprotocol"
-                ),
-            )
-            return
-
-        if not self._is_local_host(self.host):
-            QMessageBox.warning(
-                self,
-                "Только локальный доступ",
-                (
-                    "Файловый менеджер подключается только "
-                    "к локальному IP-адресу Keenetic."
-                ),
-            )
-            return
-
-        share = self._clean_share(
-            self.share_edit.text()
-        )
-
-        if not share:
-            QMessageBox.warning(
-                self,
-                "Не указан общий ресурс",
-                (
-                    "Введите имя SMB-ресурса, опубликованного "
-                    "на Keenetic."
-                ),
-            )
-            return
-
-        username = self.username_edit.text().strip()
-        password = self.password_edit.text()
-
-        try:
-            # Удаляем предыдущую сессию этого процесса, чтобы
-            # можно было переподключиться с другими данными.
-            try:
-                smbclient.delete_session(
-                    self.host,
-                )
-            except Exception:
-                pass
-
-            ClientConfig(
-                username=username or None,
-                password=password or None,
-            )
-            smbclient.register_session(
-                self.host,
-                username=username or None,
-                password=password or None,
-                connection_timeout=8,
-            )
-
-            # Реальный запрос подтверждает существование ресурса.
-            root_path = self._share_root(
-                share
-            )
-            self._run_smb(
-                lambda: smbclient.listdir(root_path),
-                retry=False,
-            )
-
-            if self.current_parts:
-                saved_path = (
-                    root_path
-                    + "\\"
-                    + "\\".join(
-                        self.current_parts
-                    )
-                )
-                try:
-                    self._run_smb(
-                        lambda: smbclient.listdir(saved_path),
-                        retry=False,
-                    )
-                except Exception:
-                    self.current_parts = []
-        except Exception as error:
-            self.connected = False
-            self._set_connected(False)
-            self._show_smb_error(
-                "Не удалось подключиться",
-                error,
-            )
-            return
-
-        self.share_name = share
-        self.connected = True
-        self._username = username
-        self._password = password
-
-        self._save_profile(
-            share=share,
-            username=username,
-            password=password,
-        )
-
-        self._set_connected(True)
-        self.refresh()
-
-    def closeEvent(self, event) -> None:
-        if smbclient is not None:
-            try:
-                smbclient.delete_session(
-                    self.host,
-                )
-            except Exception:
-                pass
-
-        super().closeEvent(event)
-
-    # ---------------------------------------------------------
-    # Navigation and listing
-    # ---------------------------------------------------------
-
-    def refresh(self) -> None:
-        if not self.connected:
-            return
-
-        path = self._current_unc()
-
-        def read_entries() -> list[SmbEntry]:
-            entries: list[SmbEntry] = []
-
-            with smbclient.scandir(path) as iterator:
-                for item in iterator:
-                    try:
-                        stat = item.stat()
-                        modified = float(
-                            stat.st_mtime
-                        )
-                        size = (
-                            0
-                            if item.is_dir()
-                            else int(stat.st_size)
-                        )
-                    except Exception:
-                        modified = None
-                        size = 0
-
-                    entries.append(
-                        SmbEntry(
-                            name=item.name,
-                            is_dir=item.is_dir(),
-                            size=size,
-                            modified=modified,
-                        )
-                    )
-
-            entries.sort(
-                key=lambda entry: (
-                    not entry.is_dir,
-                    entry.name.casefold(),
-                )
-            )
-            return entries
-
-        try:
-            entries = self._run_smb(
-                read_entries
-            )
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось прочитать папку",
-                error,
-            )
-            return
-
-        self._entries = entries
-        self._fill_table()
-        self._update_path_label()
-        self._update_action_buttons()
-
-    def _fill_table(self) -> None:
-        self.table.setRowCount(
-            len(self._entries)
-        )
-
-        for row, entry in enumerate(
-            self._entries
-        ):
-            name_item = QTableWidgetItem(
-                entry.name
-            )
-            name_item.setData(
-                Qt.ItemDataRole.UserRole,
-                row,
-            )
-
-            type_item = QTableWidgetItem(
-                "Папка"
-                if entry.is_dir
-                else "Файл"
-            )
-            size_item = QTableWidgetItem(
-                ""
-                if entry.is_dir
-                else self._format_size(
-                    entry.size
-                )
-            )
-            modified_item = QTableWidgetItem(
-                self._format_time(
-                    entry.modified
-                )
-            )
-
-            self.table.setItem(
-                row,
-                0,
-                name_item,
-            )
-            self.table.setItem(
-                row,
-                1,
-                type_item,
-            )
-            self.table.setItem(
-                row,
-                2,
-                size_item,
-            )
-            self.table.setItem(
-                row,
-                3,
-                modified_item,
-            )
-
-        self.table.clearSelection()
-
-    def open_row(
+    def _start_job(
         self,
-        row: int,
-        _column: int,
+        operation: Callable[[SmbJobControl], Any],
+        on_success: Callable[[Any], None],
+        *,
+        status: str,
+        error_title: str,
+        cancellable: bool = True,
+        changes_files: bool = False,
     ) -> None:
-        entry = self._entry_at(row)
-
-        if entry is None:
+        if not self._ready():
             return
+        control = SmbJobControl()
+        control.report(status)
+        result = SimpleQueue()
+        self._job = _Job(control, result, on_success, error_title, cancellable, changes_files)
+        self._update_action_buttons()
+        self._poll_job()
+        Thread(
+            target=_run_in_background, args=(operation, control, result),
+            name="keenetic-smb-job", daemon=True,
+        ).start()
+        self._job_timer.start()
 
-        if entry.is_dir:
-            self.current_parts.append(
-                entry.name
-            )
-            self._save_last_path()
-            self.refresh()
+    def _poll_job(self) -> None:
+        job = self._job
+        if job is None:
             return
-
-        self._open_remote_file(entry)
-
-    def go_up(self) -> None:
-        if not self.connected:
-            return
-
-        if self.current_parts:
-            self.current_parts.pop()
-            self._save_last_path()
-            self.refresh()
-
-    # ---------------------------------------------------------
-    # File operations
-    # ---------------------------------------------------------
-
-    def create_folder(self) -> None:
-        if not self.connected:
-            return
-
-        name, accepted = QInputDialog.getText(
-            self,
-            "Новая папка",
-            "Название папки:",
-        )
-        name = name.strip()
-
-        if not accepted or not name:
-            return
-
-        if not self._valid_name(name):
-            QMessageBox.warning(
-                self,
-                "Недопустимое имя",
-                "Название содержит недопустимые символы.",
-            )
-            return
-
         try:
-            self._run_smb(
-                lambda: smbclient.mkdir(
-                    self._child_unc(name)
+            result, error = job.results.get_nowait()
+        except Empty:
+            progress = job.control.progress()
+            if job.control.cancel_requested:
+                label = (
+                    "Завершаю сохранение текущего файла. Следующие отменены."
+                    if progress.publishing else "Отмена запрошена. Жду ответа текущей операции."
                 )
-            )
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось создать папку",
-                error,
-            )
+            else:
+                label = progress.text
+            if progress.total is None:
+                self.progress_bar.setRange(0, 0)
+                if progress.done and not job.control.cancel_requested:
+                    label += f" · {self._format_size(progress.done)}"
+            else:
+                self.progress_bar.setRange(0, 1000)
+                self.progress_bar.setValue(
+                    min(1000, 1000 * progress.done // progress.total)
+                    if progress.total else 0
+                )
+            self.status_label.setText(label)
             return
 
-        self.refresh()
-
-    def upload_files(self) -> None:
-        if not self.connected:
-            return
-
-        files, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Выберите файлы для загрузки",
-        )
-
-        if not files:
-            return
-
-        for local_path in files:
-            remote_path = self._child_unc(
-                os.path.basename(local_path)
+        self._job_timer.stop()
+        self._job = None
+        if job.changes_files:
+            # A partially completed batch or failed refresh must never leave
+            # interactive, stale rows after a mutation.
+            self._set_entries([])
+        self._update_action_buttons()
+        self.status_label.clear()
+        if isinstance(error, SmbCancelled):
+            self.status_label.setText(
+                f"{error} Нажмите «Обновить»." if job.changes_files else str(error)
             )
+        elif error is not None:
+            if job.changes_files:
+                self.status_label.setText("Чтобы проверить состояние папки, нажмите «Обновить».")
+            self._show_smb_error(job.error_title, error)
+        else:
+            job.on_success(result)
 
-            if (
-                self._remote_exists(remote_path)
-                and not self._confirm_replace(
-                    os.path.basename(local_path)
-                )
-            ):
-                continue
+    def _cancel_job(self) -> None:
+        if self._job is not None and self._job.cancellable:
+            self._job.control.cancel()
+            self.cancel_button.setEnabled(False)
+            self._poll_job()
 
-            try:
-                with open(
-                    local_path,
-                    "rb",
-                ) as source:
-                    with smbclient.open_file(
-                        remote_path,
-                        mode="wb",
-                    ) as destination:
-                        shutil.copyfileobj(
-                            source,
-                            destination,
-                            length=1024 * 1024,
-                        )
-            except Exception as error:
-                self._show_smb_error(
-                    "Не удалось загрузить файл",
-                    error,
-                )
+    def done(self, result: int) -> None:
+        if self._job is not None:
+            if not self._job.cancellable:
+                self.status_label.setText("Дождитесь окончания изменения на накопителе.")
                 return
+        self._stop_jobs_on_exit()
+        super().done(result)
 
-        self.refresh()
-
-    def download_selected(self) -> None:
-        entry = self._selected_entry()
-
-        if entry is None:
-            return
-
-        destination = QFileDialog.getExistingDirectory(
-            self,
-            "Выберите папку для сохранения",
-        )
-
-        if not destination:
-            return
-
-        local_target = os.path.join(
-            destination,
-            entry.name,
-        )
-
-        if (
-            os.path.exists(local_target)
-            and not self._confirm_replace(
-                entry.name
-            )
-        ):
-            return
-
-        try:
-            if entry.is_dir:
-                self._download_directory(
-                    self._child_unc(entry.name),
-                    Path(local_target),
-                )
-            else:
-                self._download_file(
-                    self._child_unc(entry.name),
-                    Path(local_target),
-                )
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось скачать объект",
-                error,
-            )
-
-    def rename_selected(self) -> None:
-        entry = self._selected_entry()
-
-        if entry is None:
-            return
-
-        new_name, accepted = QInputDialog.getText(
-            self,
-            "Переименовать",
-            "Новое имя:",
-            text=entry.name,
-        )
-        new_name = new_name.strip()
-
-        if (
-            not accepted
-            or not new_name
-            or new_name == entry.name
-        ):
-            return
-
-        if not self._valid_name(new_name):
-            QMessageBox.warning(
-                self,
-                "Недопустимое имя",
-                "Название содержит недопустимые символы.",
-            )
-            return
-
-        target = self._child_unc(new_name)
-
-        if self._remote_exists(target):
-            QMessageBox.warning(
-                self,
-                "Объект уже существует",
-                (
-                    "Файл или папка с таким именем "
-                    "уже существует."
-                ),
-            )
-            return
-
-        try:
-            self._run_smb(
-                lambda: smbclient.rename(
-                    self._child_unc(entry.name),
-                    target,
-                )
-            )
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось переименовать",
-                error,
-            )
-            return
-
-        self.refresh()
-
-    def delete_selected(self) -> None:
-        entry = self._selected_entry()
-
-        if entry is None:
-            return
-
-        answer = ask_yes_no(
-            self,
-            "Удалить объект",
-            (
-                "Удалить без возможности восстановления?\n\n"
-                f"{entry.name}"
-            ),
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            path = self._child_unc(
-                entry.name
-            )
-
-            if entry.is_dir:
-                self._remove_directory(path)
-            else:
-                smbclient.remove(path)
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось удалить объект",
-                error,
-            )
-            return
-
-        self.refresh()
-
-    def _open_remote_file(
-        self,
-        entry: SmbEntry,
-    ) -> None:
-        temp_dir = Path(
-            tempfile.gettempdir()
-        ) / APP_STORAGE_NAMESPACE / "smb"
-        temp_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-        local_path = temp_dir / entry.name
-
-        try:
-            self._download_file(
-                self._child_unc(entry.name),
-                local_path,
-            )
-        except Exception as error:
-            self._show_smb_error(
-                "Не удалось открыть файл",
-                error,
-            )
-            return
-
-        QDesktopServices.openUrl(
-            QUrl.fromLocalFile(
-                str(local_path)
-            )
-        )
-
-    def _download_file(
-        self,
-        remote_path: str,
-        local_path: Path,
-    ) -> None:
-        local_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        with smbclient.open_file(
-            remote_path,
-            mode="rb",
-        ) as source:
-            with local_path.open("wb") as destination:
-                shutil.copyfileobj(
-                    source,
-                    destination,
-                    length=1024 * 1024,
-                )
-
-    def _download_directory(
-        self,
-        remote_path: str,
-        local_path: Path,
-    ) -> None:
-        local_path.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        with smbclient.scandir(
-            remote_path
-        ) as iterator:
-            for item in iterator:
-                remote_child = (
-                    remote_path
-                    + "\\"
-                    + item.name
-                )
-                local_child = (
-                    local_path
-                    / item.name
-                )
-
-                if item.is_dir():
-                    self._download_directory(
-                        remote_child,
-                        local_child,
-                    )
-                else:
-                    self._download_file(
-                        remote_child,
-                        local_child,
-                    )
-
-    def _remove_directory(
-        self,
-        remote_path: str,
-    ) -> None:
-        with smbclient.scandir(
-            remote_path
-        ) as iterator:
-            entries = list(iterator)
-
-        for item in entries:
-            child = (
-                remote_path
-                + "\\"
-                + item.name
-            )
-
-            if item.is_dir():
-                self._remove_directory(
-                    child
-                )
-            else:
-                smbclient.remove(child)
-
-        smbclient.rmdir(remote_path)
-
-    # ---------------------------------------------------------
-    # Helpers
-    # ---------------------------------------------------------
-
-    def _set_connected(
-        self,
-        connected: bool,
-    ) -> None:
-        self.connected = connected
-        self.connect_button.setText(
-            "Переподключить"
-            if connected
-            else "Подключить"
-        )
-
-        for widget in (
-            self.up_button,
-            self.refresh_button,
-            self.new_folder_button,
-            self.upload_button,
-        ):
-            widget.setEnabled(connected)
-
-        self._update_action_buttons()
-
-        if not connected:
-            self.path_label.setText(
-                "Не подключено"
-            )
-            self.table.setRowCount(0)
+    def _stop_jobs_on_exit(self) -> None:
+        if self._job is not None:
+            self._job.control.cancel()
+            self._job = None
+        self._job_timer.stop()
+        self._closed = True
 
     def _update_action_buttons(self) -> None:
-        selected = (
-            self.connected
-            and self._selected_entry()
-            is not None
-        )
-
-        for widget in (
-            self.download_button,
-            self.rename_button,
-            self.delete_button,
-        ):
+        ready = self._ready()
+        connected = ready and self.connected
+        selected = connected and self._selected_entry() is not None
+        self.connect_button.setText("Переподключить" if self.connected else "Подключить")
+        for widget in (self.share_edit, self.username_edit, self.password_edit, self.connect_button):
+            widget.setEnabled(ready)
+        self.remember_password_checkbox.setEnabled(ready and keyring is not None)
+        self.table.setEnabled(connected)
+        for widget in (self.refresh_button, self.new_folder_button, self.upload_button):
+            widget.setEnabled(connected)
+        for widget in (self.download_button, self.rename_button, self.delete_button):
             widget.setEnabled(selected)
+        self.up_button.setEnabled(connected and bool(self.current_parts))
+        self.progress_bar.setVisible(self._job is not None)
+        cancellable = self._job is not None and self._job.cancellable
+        self.cancel_button.setVisible(cancellable)
+        self.cancel_button.setEnabled(cancellable and not self._job.control.cancel_requested)
 
-        self.up_button.setEnabled(
-            self.connected
-            and bool(self.current_parts)
-        )
-
-    def _update_path_label(self) -> None:
-        self.path_label.setText(
-            self._current_unc()
-        )
-
-    def _selected_entry(
-        self,
-    ) -> SmbEntry | None:
-        rows = self.table.selectionModel().selectedRows()
-
-        if not rows:
-            return None
-
-        return self._entry_at(
-            rows[0].row()
-        )
-
-    def _entry_at(
-        self,
-        row: int,
-    ) -> SmbEntry | None:
-        if 0 <= row < len(self._entries):
-            return self._entries[row]
-
-        return None
-
-    def _share_root(
-        self,
-        share: str | None = None,
-    ) -> str:
-        selected_share = (
-            share
-            if share is not None
-            else self.share_name
-        )
-
-        return (
-            rf"\\{self.host}"
-            rf"\{selected_share}"
-        )
-
-    def _current_unc(self) -> str:
-        root = self._share_root()
-
-        if not self.current_parts:
-            return root
-
-        return (
-            root
-            + "\\"
-            + "\\".join(self.current_parts)
-        )
-
-    def _child_unc(
-        self,
-        name: str,
-    ) -> str:
-        return (
-            self._current_unc()
-            + "\\"
-            + name
-        )
-
-    def _register_current_session(self) -> None:
+    def connect_share(self) -> None:
+        if not self._ready():
+            return
         if smbclient is None:
-            raise RuntimeError(
-                "Библиотека smbprotocol не установлена."
+            QMessageBox.critical(
+                self, "Не установлена SMB-библиотека",
+                "Установите пакет smbprotocol:\n\npython -m pip install smbprotocol",
             )
+            return
+        if not is_local_host(self.host):
+            QMessageBox.warning(
+                self, "Только локальный доступ",
+                "Файловый менеджер подключается только к локальному IP-адресу Keenetic.",
+            )
+            return
+        name = self.share_edit.text().strip().strip("\\/")
+        if not valid_name(name):
+            QMessageBox.warning(
+                self, "Некорректное имя ресурса", "Введите только имя ресурса SMB, без пути.",
+            )
+            return
+        share = SmbShare(
+            smbclient, self.host, name, self.username_edit.text().strip(), self.password_edit.text(),
+        )
+        parts = self._saved_parts if name.casefold() == self._saved_share.casefold() else ()
 
-        smbclient.register_session(
-            self.host,
-            username=self._username or None,
-            password=self._password or None,
-            connection_timeout=8,
+        def connect(control: SmbJobControl) -> tuple[Parts, list[SmbEntry]]:
+            with share.session() as session:
+                if parts:
+                    try:
+                        return parts, session.list_entries(parts, control)
+                    except OSError:
+                        control.check()
+                return (), session.list_entries((), control)
+
+        def show_listing(result: tuple[Parts, list[SmbEntry]]) -> None:
+            actual_parts, entries = result
+            self._apply_listing(share, actual_parts, entries)
+            self._save_profile(share)
+            if parts and not actual_parts:
+                self.status_label.setText("Последняя папка недоступна. Открыт общий ресурс.")
+
+        self._start_job(
+            connect, show_listing, status="Подключение к общему ресурсу…",
+            error_title="Не удалось подключиться",
         )
 
-    def _reset_and_reconnect(self) -> None:
-        if smbclient is None:
+    def _apply_listing(self, share: SmbShare, parts: Parts, entries: list[SmbEntry]) -> None:
+        # One successful snapshot commits the path, table and selection together.
+        self._share = share
+        self.current_parts = parts
+        self._saved_share = share.name
+        self._saved_parts = parts
+        self.path_label.setText(share.path(parts))
+        self._set_entries(entries)
+        self.settings.setValue(f"{self.profile_key}/last_path", "\\".join(parts))
+        self._update_action_buttons()
+
+    def _set_entries(self, entries: list[SmbEntry]) -> None:
+        with QSignalBlocker(self.table):
+            self._entries = entries
+            self.table.clearSelection()
+            self.table.clearContents()
+            self.table.setRowCount(len(entries))
+            for row, entry in enumerate(entries):
+                label = (
+                    "Недоступно" if not entry.accessible else "Папка" if entry.is_dir else "Файл"
+                )
+                for column, text in enumerate((
+                    entry.name, label, "" if entry.is_dir else self._format_size(entry.size),
+                    self._format_time(entry.modified),
+                )):
+                    self.table.setItem(row, column, QTableWidgetItem(text))
+
+    def _navigate(self, parts: Parts, *, completed: str = "") -> None:
+        share = self._share
+        if share is None or not self._ready():
             return
 
-        try:
-            smbclient.delete_session(
-                self.host
-            )
-        except Exception:
-            pass
+        def read(control: SmbJobControl) -> list[SmbEntry]:
+            with share.session() as session:
+                return session.list_entries(parts, control)
 
-        try:
-            smbclient.reset_connection_cache(
-                fail_on_error=False
-            )
-        except TypeError:
-            smbclient.reset_connection_cache()
-        except Exception:
-            pass
+        def display(entries: list[SmbEntry]) -> None:
+            self._apply_listing(share, parts, entries)
+            self.status_label.setText(completed)
 
-        self._register_current_session()
+        self._start_job(
+            read, display,
+            status=f"Чтение папки: {share.path(parts)}", error_title="Не удалось прочитать папку",
+        )
 
-    def _run_smb(
+    def refresh(self) -> None:
+        self._navigate(self.current_parts)
+
+    def go_up(self) -> None:
+        if self.current_parts:
+            self._navigate(self.current_parts[:-1])
+
+    def open_row(self, row: int, _column: int) -> None:
+        if self._share is None or not self._ready() or not (0 <= row < len(self._entries)):
+            return
+        entry = self._entries[row]
+        if not entry.accessible:
+            return
+        parts = (*self.current_parts, entry.name)
+        if entry.is_dir:
+            self._navigate(parts)
+        else:
+            self._open_remote_file(self._share, parts, entry.size)
+
+    def _selected_entry(self) -> SmbEntry | None:
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            row = rows[0].row()
+            if 0 <= row < len(self._entries) and self._entries[row].accessible:
+                return self._entries[row]
+        return None
+
+    def _start_mutation(
         self,
-        operation,
-        *,
-        retry: bool = True,
-    ):
-        try:
-            return operation()
-        except Exception as error:
-            if (
-                not retry
-                or not self._is_connection_closed_error(
-                    error
-                )
-            ):
-                raise
-
-            self._reset_and_reconnect()
-            return operation()
-
-    @staticmethod
-    def _is_connection_closed_error(
-        error: Exception,
-    ) -> bool:
-        message = str(error).lower()
-
-        markers = (
-            "wsaeshutdown",
-            "socket aborted by peer",
-            "treating as eof",
-            "connection reset",
-            "connection aborted",
-            "broken pipe",
-            "unexpected eof",
-            "end of file",
-            "network name deleted",
-            "status_network_name_deleted",
-            "status_connection_disconnected",
+        share: SmbShare,
+        mutation: Callable[[SmbSession, SmbJobControl], None],
+        status: str,
+        error_title: str,
+    ) -> None:
+        def apply(control: SmbJobControl) -> None:
+            with share.session() as session:
+                mutation(session, control)
+        self._start_job(
+            apply, lambda _: self.refresh(), status=status, error_title=error_title,
+            cancellable=False, changes_files=True,
         )
 
-        return any(
-            marker in message
-            for marker in markers
+    def create_folder(self) -> None:
+        share, parts = self._share, self.current_parts
+        if share is None or not self._ready():
+            return
+        name, accepted = QInputDialog.getText(
+            self, "Новая папка", f"Название папки в {share.path(parts)}:",
+        )
+        name = name.strip()
+        if not accepted or not name:
+            return
+        if not valid_name(name):
+            QMessageBox.warning(self, "Недопустимое имя", "Введите имя папки без пути.")
+            return
+        self._start_mutation(
+            share, lambda session, _: session.make_directory((*parts, name)),
+            "Создание папки…", "Не удалось создать папку",
         )
 
-    @staticmethod
-    def _normalize_host(
-        host: str,
-    ) -> str:
-        text = str(host or "").strip()
+    def rename_selected(self) -> None:
+        share, parts = self._share, self.current_parts
+        entry = self._selected_entry()
+        if share is None or entry is None or not self._ready():
+            return
+        source = (*parts, entry.name)
+        name, accepted = QInputDialog.getText(
+            self, "Переименовать", f"Новое имя для {share.path(source)}:", text=entry.name,
+        )
+        name = name.strip()
+        if not accepted or not name or name == entry.name:
+            return
+        if not valid_name(name):
+            QMessageBox.warning(self, "Недопустимое имя", "Введите имя объекта без пути.")
+            return
+        self._start_mutation(
+            share, lambda session, _: session.rename(source, (*parts, name)),
+            "Переименование…", "Не удалось переименовать",
+        )
 
-        for prefix in (
-            "https://",
-            "http://",
-        ):
-            if text.lower().startswith(prefix):
-                text = text[len(prefix):]
+    def delete_selected(self) -> None:
+        share = self._share
+        entry = self._selected_entry()
+        if share is None or entry is None or not self._ready():
+            return
+        parts = (*self.current_parts, entry.name)
+        question = (
+            "Удалить папку и всё её содержимое без возможности восстановления?"
+            if entry.is_dir else "Удалить файл без возможности восстановления?"
+        )
+        if ask_yes_no(
+            self, "Удалить объект", f"{question}\n\n{share.path(parts)}",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._start_mutation(
+            share, lambda session, control: session.delete(parts, entry.is_dir, control),
+            "Удаление…", "Не удалось удалить объект",
+        )
 
-        text = text.split("/", 1)[0]
+    def upload_files(self) -> None:
+        share, parts = self._share, self.current_parts
+        if share is None or not self._ready():
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "Выберите файлы для загрузки")
+        if not files:
+            return
+        sources = tuple(Path(file) for file in files)
 
-        # Корректно удаляем порт только у IPv4/имени.
-        if text.count(":") == 1:
-            text = text.split(":", 1)[0]
+        def inspect(control: SmbJobControl) -> list[tuple[Path, bool]]:
+            with share.session() as session:
+                planned = []
+                for source in sources:
+                    control.check()
+                    planned.append((source, session.file_present((*parts, source.name))))
+                control.check()
+                return planned
 
-        return text
+        def confirm(planned: list[tuple[Path, bool]]) -> None:
+            approved = [
+                (source, existing) for source, existing in planned
+                if not existing or self._confirm_replace(share.path((*parts, source.name)))
+            ]
+            if not approved:
+                return
 
-    @staticmethod
-    def _is_local_host(
-        host: str,
-    ) -> bool:
-        try:
-            address = ipaddress.ip_address(
-                host
+            def upload(control: SmbJobControl) -> int:
+                count = 0
+                with share.session() as session:
+                    try:
+                        for source, existing in approved:
+                            session.upload_file(
+                                source, (*parts, source.name), replace=existing, control=control,
+                            )
+                            count += 1
+                    except Exception as error:
+                        if not count:
+                            raise
+                        note = f"{error}\nУже загружено файлов: {count} из {len(approved)}."
+                        if isinstance(error, SmbCancelled):
+                            raise SmbCancelled(note) from error
+                        raise OSError(note) from error
+                return count
+
+            def finish(count: int) -> None:
+                self._navigate(parts, completed=f"Загружено файлов: {count}.")
+
+            self._start_job(
+                upload, finish, status="Загрузка…", error_title="Не удалось загрузить файл",
+                changes_files=True,
             )
+
+        self._start_job(
+            inspect, confirm, status="Проверяю файлы назначения…",
+            error_title="Не удалось проверить файлы назначения",
+        )
+
+    def download_selected(self) -> None:
+        share = self._share
+        entry = self._selected_entry()
+        if share is None or entry is None or not self._ready():
+            return
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку для сохранения")
+        if not selected:
+            return
+        parts = (*self.current_parts, entry.name)
+        target = Path(selected) / entry.name
+
+        def inspect(control: SmbJobControl) -> bool:
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                return False
+            control.check()
+            if (
+                entry.is_dir or not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise FileExistsError(f"Выберите папку без одноимённого объекта:\n{target}")
+            return True
+
+        def confirm(existing: bool) -> None:
+            if existing and not self._confirm_replace(str(target)):
+                return
+
+            def download(control: SmbJobControl) -> None:
+                with share.session() as session:
+                    if entry.is_dir:
+                        session.download_directory(parts, target, control)
+                    else:
+                        session.download_file(
+                            parts, target, replace=existing, control=control, size=entry.size,
+                        )
+
+            self._start_job(
+                download, lambda _: self.status_label.setText(f"Сохранено: {target}"),
+                status="Скачивание…", error_title="Не удалось скачать объект",
+            )
+
+        self._start_job(
+            inspect, confirm, status="Проверяю папку назначения…",
+            error_title="Не удалось выбрать место для сохранения",
+        )
+
+    def _open_remote_file(self, share: SmbShare, parts: Parts, size: int) -> None:
+        def download(control: SmbJobControl) -> Path:
+            parent = Path(tempfile.mkdtemp(prefix=f"{APP_STORAGE_NAMESPACE}-smb-"))
+            path = parent / parts[-1]
+            try:
+                with share.session() as session:
+                    session.download_file(parts, path, replace=False, control=control, size=size)
+                control.check()
+            except Exception:
+                shutil.rmtree(parent, ignore_errors=True)
+                raise
+            return path
+
+        def open_file(path: Path) -> None:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                QMessageBox.warning(self, "Не удалось открыть файл", str(path))
+
+        self._start_job(
+            download, open_file, status="Готовлю локальную копию…",
+            error_title="Не удалось открыть файл",
+        )
+
+    @staticmethod
+    def _normalize_host(host: str) -> str:
+        text = str(host or "").strip()
+        try:
+            if "://" in text:
+                return unquote(urlsplit(text).hostname or "")
+            if text.startswith("["):
+                return unquote(urlsplit("//" + text).hostname or "")
         except ValueError:
-            return False
-
-        return bool(
-            address.is_private
-            or address.is_link_local
-            or address.is_loopback
-        )
+            return ""
+        text = text.split("/", 1)[0]
+        return text.split(":", 1)[0] if text.count(":") == 1 else text
 
     @staticmethod
-    def _clean_share(
-        value: str,
-    ) -> str:
-        return (
-            str(value or "")
-            .strip()
-            .strip("\\/")
-        )
-
-    @staticmethod
-    def _valid_name(
-        name: str,
-    ) -> bool:
-        return not any(
-            character in name
-            for character in '<>:"/\\|?*'
-        )
-
-    @staticmethod
-    def _format_size(
-        value: int,
-    ) -> str:
+    def _format_size(value: int) -> str:
         size = float(value)
-
-        for unit in (
-            "Б",
-            "КБ",
-            "МБ",
-            "ГБ",
-            "ТБ",
-        ):
+        for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
             if size < 1024 or unit == "ТБ":
-                if unit == "Б":
-                    return f"{size:.0f} {unit}"
-
-                return f"{size:.1f} {unit}"
-
+                return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
             size /= 1024
-
         return f"{value} Б"
 
     @staticmethod
-    def _format_time(
-        value: float | None,
-    ) -> str:
-        if value is None:
+    def _format_time(value: float | None) -> str:
+        try:
+            return "" if value is None else datetime.fromtimestamp(value).strftime("%d.%m.%Y %H:%M")
+        except (OSError, OverflowError, ValueError):
             return ""
 
-        try:
-            return datetime.fromtimestamp(
-                value
-            ).strftime(
-                "%d.%m.%Y %H:%M"
-            )
-        except (
-            OSError,
-            OverflowError,
-            ValueError,
-        ):
-            return ""
+    def _confirm_replace(self, path: str) -> bool:
+        return ask_yes_no(
+            self, "Заменить файл",
+            f"Файл с таким именем уже существует. Заменить?\n\n{path}",
+        ) == QMessageBox.StandardButton.Yes
 
-    @staticmethod
-    def _confirm_replace(
-        name: str,
-    ) -> bool:
-        answer = ask_yes_no(
-            None,
-            "Заменить объект",
-            (
-                "Объект с таким именем уже существует. "
-                "Заменить?\n\n"
-                f"{name}"
-            ),
-        )
-
-        return (
-            answer
-            == QMessageBox.StandardButton.Yes
-        )
-
-    @staticmethod
-    def _show_smb_error(
-        title: str,
-        error: Exception,
-    ) -> None:
-        message = str(error).strip()
-
-        if not message:
-            message = error.__class__.__name__
-
-        QMessageBox.critical(
-            None,
-            title,
-            message,
-        )
-
-    def _remote_exists(
-        self,
-        path: str,
-    ) -> bool:
-        try:
-            self._run_smb(
-                lambda: smbclient.stat(path)
-            )
-            return True
-        except Exception:
-            return False
+    def _show_smb_error(self, title: str, error: Exception) -> None:
+        QMessageBox.critical(self, title, str(error).strip() or error.__class__.__name__)

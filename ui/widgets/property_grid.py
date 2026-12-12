@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from collections.abc import Iterable
 from typing import Any
 
@@ -146,7 +147,7 @@ class PropertyGrid(QWidget):
             Qt.AlignmentFlag.AlignLeft
             | Qt.AlignmentFlag.AlignTop
         )
-        caption_label.setStyleSheet(
+        set_adaptive_style(caption_label,
             """
             QLabel#propertyGridCaption {
                 color: #94a3b8;
@@ -169,7 +170,7 @@ class PropertyGrid(QWidget):
             Qt.AlignmentFlag.AlignLeft
             | Qt.AlignmentFlag.AlignTop
         )
-        value_label.setStyleSheet(
+        set_adaptive_style(value_label,
             """
             QLabel#propertyGridValue {
                 color: #e2e8f0;

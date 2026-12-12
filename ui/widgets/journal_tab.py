@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
 
 from core.services.journal_event_analyzer import JournalEventAnalyzer
 
+from ui.web_style import SemanticItemDelegate
+
 
 class JournalSummaryChip(QFrame):
     def __init__(
@@ -210,6 +212,7 @@ class JournalTab(QWidget):
         root.addLayout(controls)
 
         self.table = QTableWidget(0, 5)
+        self.table.setItemDelegate(SemanticItemDelegate(self.table))
         self.table.setObjectName("journalTable")
         self.table.setHorizontalHeaderLabels(
             ["Время", "Уровень", "Категория", "Источник", "Событие и пояснение"]

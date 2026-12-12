@@ -27,11 +27,13 @@ class MainStartupTests(unittest.TestCase):
         application.exec.return_value = 0
         window = main_window_class.return_value
 
-        with patch("main.get_crash_report_service") as service_factory:
+        with (patch("main.get_crash_report_service") as service_factory,
+              patch("main.create_application_settings") as settings):
+            settings.return_value.value.return_value = "web"
             result = main.main()
 
         self.assertEqual(result, 0)
-        apply_theme.assert_called_once_with(application)
+        apply_theme.assert_called_once_with(application, "web")
         icon_class.assert_called_once_with(str(main.APP_ICON_PATH))
         application.setWindowIcon.assert_called_once_with(
             icon_class.return_value

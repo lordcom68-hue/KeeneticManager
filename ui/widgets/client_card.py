@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 import re
 from typing import Any
 
@@ -195,7 +196,7 @@ class ClientCard(QFrame):
             self.port_button
         )
 
-        speed_row.setStyleSheet(
+        set_adaptive_style(speed_row,
             """
             QFrame#wifiClientSpeedRow {
                 background: rgba(11, 18, 32, 46);
@@ -306,7 +307,7 @@ class ClientCard(QFrame):
                 "idle": ("#64748b", "#94a3b8"),
             }
             fill, border = colors[status]
-            self.activity.setStyleSheet(
+            set_adaptive_style(self.activity,
                 f"background:{fill};"
                 f"border:1px solid {border};"
                 "border-radius:6px;"
@@ -325,7 +326,7 @@ class ClientCard(QFrame):
             self.badge.property("badge_style")
             != badge_style
         ):
-            self.badge.setStyleSheet(
+            set_adaptive_style(self.badge,
                 badge_style
             )
             self.badge.setProperty(
@@ -407,15 +408,8 @@ class ClientCard(QFrame):
             presence_text,
         )
 
-        details = self._build_all_details(
-            client=client,
-            wired=wired,
-            mac=mac,
-        )
-
-        self.property_grid.set_items(
-            details
-        )
+        if self.expanded:
+            self._refresh_details()
 
         self._update_port_button(
             client,
@@ -447,6 +441,17 @@ class ClientCard(QFrame):
 
         if label.text() != text:
             label.setText(text)
+
+    def _refresh_details(self) -> None:
+        # Closed cards can account for thousands of label widgets. Only render
+        # details when expanded, using the latest monitoring snapshot.
+        self.property_grid.set_items(
+            self._build_all_details(
+                client=self.client,
+                wired=self.client.get("connection_kind") == "wired",
+                mac=str(self.client.get("mac") or "—"),
+            )
+        )
 
     def _build_all_details(
         self,
@@ -990,19 +995,18 @@ class ClientCard(QFrame):
         self.expanded = checked
         self._expanded_states[self.client_key] = checked
 
-        has_details = (
-            self.property_grid.has_items()
-        )
+        if checked:
+            self._refresh_details()
 
         set_expanded_without_flicker(
             owner=self,
             content=self.extra_widget,
-            expanded=(
-                checked
-                and has_details
-            ),
+            expanded=checked and self.property_grid.has_items(),
             after_change=self._update_arrow,
         )
+
+        if not checked:
+            self.property_grid.set_items(())
 
         QTimer.singleShot(
             0,

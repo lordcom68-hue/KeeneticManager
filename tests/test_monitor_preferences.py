@@ -250,6 +250,9 @@ class ShutdownContractTests(unittest.TestCase):
                 self.firmware_inspection_worker = None
 
         window = ShutdownWindow()
+        # Preload the status bar and its font before timing thread shutdown.
+        # A cold Qt/font cache can take longer than the shutdown budget itself.
+        window.statusBar().showMessage("Готово к проверке закрытия")
         window.show()
         self.app.processEvents()
 

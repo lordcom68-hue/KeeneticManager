@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 
 from core.services.router_self_check_service import RouterSelfCheckResult
 
+from ui.web_style import SemanticItemDelegate
+
 
 class RouterSelfCheckDialog(QDialog):
     STATUS_TEXT = {
@@ -102,6 +104,7 @@ class RouterSelfCheckDialog(QDialog):
         self.comparison_label.setWordWrap(True)
 
         self.table = QTableWidget(0, 6)
+        self.table.setItemDelegate(SemanticItemDelegate(self.table))
         self.table.setHorizontalHeaderLabels(
             (
                 "Статус",

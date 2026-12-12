@@ -25,3 +25,17 @@ class WifiLogicalSnapshot:
     config: dict[str, Any]
     runtime: dict[str, Any]
 
+
+
+@dataclass(frozen=True)
+class WifiUpdateTarget:
+    """Read-only edit context shared by validation, planning and apply."""
+
+    config: dict[str, Any]
+    runtime: dict[str, Any]
+    logical_snapshot: WifiLogicalSnapshot
+    profile_id: str
+    profile_config: dict[str, Any]
+    profile_interfaces: list[str]
+    mapped_profiles: dict[str, list[str]] | None
+    old_ssid: str

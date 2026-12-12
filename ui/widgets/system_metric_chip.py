@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QFrame,
@@ -72,7 +73,7 @@ class SystemMetricChip(QFrame):
             if metric_kind == "cpu"
             else "#60a5fa"
         )
-        self.progress.setStyleSheet(
+        set_adaptive_style(self.progress,
             "QProgressBar::chunk {"
             f" background-color: {accent};"
             " border-radius: 2px;"

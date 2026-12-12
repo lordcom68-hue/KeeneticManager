@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import capability_tokens
+
 from typing import Any
 
 from core.rci import RCI_ENDPOINTS, RouterCapabilities
@@ -64,21 +66,7 @@ class UsbService:
             "storage": self.client.capabilities.storage,
         }
 
-    @staticmethod
-    def split_capability_tokens(value: Any) -> set[str]:
-        if isinstance(value, str):
-            return {
-                item.strip().lower()
-                for item in value.split(",")
-                if item.strip()
-            }
-        if isinstance(value, (list, tuple, set)):
-            return {
-                str(item).strip().lower()
-                for item in value
-                if str(item).strip()
-            }
-        return set()
+    split_capability_tokens = staticmethod(capability_tokens)
 
     def detect_rci_endpoint(
         self,

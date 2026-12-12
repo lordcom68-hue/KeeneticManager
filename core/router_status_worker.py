@@ -1,407 +1,264 @@
 from __future__ import annotations
 
-import http.client
-import socket
-import ssl
+import math
 import threading
-from urllib.parse import urlparse
+import time
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QEventLoop,
+    QObject,
+    QThread,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QSslConfiguration
 
-from core.services.reachability import ReachabilityTracker
 from core.services.crash_report_service import report_background_exception
+from core.services.reachability import ReachabilityTracker
+from core.services.router_endpoint import router_endpoints
+from core.services.router_probe import RouterProbe, router_probe_tls
 
 
 class RouterStatusWorker(QThread):
-    """
-    Фоновая проверка реальной доступности роутеров.
+    """Read-only, independently scheduled checks of explicitly saved endpoints."""
 
-    Локальный адрес проверяется TCP-соединением.
-    KeenDNS проверяется HTTPS-запросом к службе авторизации, потому что
-    облачный сервер KeenDNS может принимать TCP-соединение,
-    даже когда сам роутер выключен.
-    """
+    observation = Signal(int, int, bool, str)  # id, profile generation, reachable, route
+    freshness_changed = Signal(int, int, bool)  # id, profile generation, stale
+    _wake = Signal()
+    MAX_PARALLEL = 4
 
-    status_changed = Signal(int, bool, str)
-    cycle_completed = Signal()
-
-    OFFLINE_STATUS_CODES = {
-        502,
-        503,
-        504,
-        521,
-        522,
-        523,
-        524,
-    }
-
-    def __init__(
-        self,
-        interval_seconds: float = 3.0,
-        timeout_seconds: float = 1.5,
-        paused: bool = False,
-        parent=None,
-    ) -> None:
+    def __init__(self, interval_seconds=3.0, timeout_seconds=1.5, paused=False, parent=None):
         super().__init__(parent)
-
-        self.interval_seconds = max(
-            1.0,
-            float(interval_seconds),
-        )
-        self.timeout_seconds = max(
-            0.5,
-            float(timeout_seconds),
-        )
-
+        self.interval_seconds = max(1.0, float(interval_seconds))
+        self.timeout_seconds = max(0.5, float(timeout_seconds))
         self._routers: list[dict] = []
-        self._routers_lock = threading.Lock()
-        self._state_lock = threading.Lock()
+        self._generations: dict[int, int] = {}
+        self._next_generation = 0
+        self._lock = threading.Lock()
         self._paused = bool(paused)
         self._refresh_requested = False
         self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
-        self._reachability = ReachabilityTracker(
-            failure_threshold=3,
-        )
+        self._reachability = ReachabilityTracker(failure_threshold=3)
 
-    def set_routers(
-        self,
-        routers: list[dict],
-    ) -> None:
-        with self._routers_lock:
-            self._routers = [
-                dict(router)
-                for router in routers
-                if router.get("id") is not None
-            ]
-            router_ids = {
-                int(router["id"])
-                for router in self._routers
+    @property
+    def freshness_seconds(self) -> float:
+        return self.interval_seconds + 2 * self.timeout_seconds
+
+    def set_routers(self, routers: list[dict]) -> None:
+        current = [
+            {k: r.get(k) for k in ("id", "local_ip", "keendns", "connection_mode")}
+            for r in routers
+            if r.get("id") is not None
+        ]
+        with self._lock:
+            old = {int(r["id"]): r for r in self._routers}
+            stable = {int(r["id"]) for r in current if old.get(int(r["id"])) == r}
+            self._generations = {
+                rid: gen for rid, gen in self._generations.items() if rid in stable
             }
+            for r in current:
+                rid = int(r["id"])
+                if rid not in self._generations:
+                    self._next_generation += 1
+                    self._generations[rid] = self._next_generation
+            self._reachability.retain_only(stable)
+            self._routers = current
+        self._wake.emit()
 
-        self._reachability.retain_only(router_ids)
-        self._wake_event.set()
+    def is_current(self, router_id: int, generation: int) -> bool:
+        with self._lock:
+            return self._generations.get(router_id) == generation and not self._stop_event.is_set()
 
     def request_refresh(self) -> None:
-        with self._state_lock:
+        with self._lock:
+            if self._refresh_requested:
+                return
             self._refresh_requested = True
-        self._wake_event.set()
+        self._wake.emit()
 
     def set_paused(self, paused: bool) -> None:
-        with self._state_lock:
+        with self._lock:
+            if self._paused == bool(paused):
+                return
             self._paused = bool(paused)
-        self._wake_event.set()
+            self._refresh_requested = False
+            # Delayed Qt signals from a previous mode cannot recolor rows.
+            self._reachability.clear()
+            for rid in self._generations:
+                self._next_generation += 1
+                self._generations[rid] = self._next_generation
+        self._wake.emit()
 
     def is_paused(self) -> bool:
-        with self._state_lock:
+        with self._lock:
             return self._paused
-
-    def _consume_refresh_request(self) -> bool:
-        with self._state_lock:
-            requested = self._refresh_requested
-            self._refresh_requested = False
-        return requested
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._wake_event.set()
+        self._wake.emit()
+
+    def _snapshot(self) -> tuple[dict[tuple[int, int], dict], bool, bool]:
+        with self._lock:
+            refresh = self._refresh_requested
+            self._refresh_requested = False
+            return (
+                {(int(r["id"]), self._generations[int(r["id"])]): r for r in self._routers},
+                self._paused,
+                refresh,
+            )
+
+    def _result(self, key: tuple[int, int], online: bool, address: str):
+        rid, generation = key
+        with self._lock:
+            if self._generations.get(rid) != generation or self._stop_event.is_set():
+                return None
+            return self._reachability.update(router_id=rid, probe_online=online, address=address)
+
+    def _new_probe(
+        self, manager: QNetworkAccessManager, profile: dict, tls: QSslConfiguration, parent: QObject
+    ) -> RouterProbe:
+        return RouterProbe(manager, router_endpoints(profile), self.timeout_seconds, tls, parent)
 
     def run(self) -> None:
-        while not self._stop_event.is_set():
-            # Состояние паузы и одноразового запроса хранится
-            # отдельно. Старый wake не должен запускать второй
-            # цикл сразу после первого.
-            self._wake_event.clear()
-            force_refresh = (
-                self._consume_refresh_request()
-            )
-
-            if self.is_paused() and not force_refresh:
-                self._wake_event.wait(0.25)
-                continue
-
-            with self._routers_lock:
-                routers = [
-                    dict(router)
-                    for router in self._routers
-                ]
-
-            for router in routers:
-                if (
-                    self._stop_event.is_set()
-                    or (
-                        self.is_paused()
-                        and not force_refresh
-                    )
-                ):
-                    break
-
-                router_id = int(router["id"])
-                try:
-                    probe_online, probe_address = self._check_router(
-                        router
-                    )
-                except Exception as error:
-                    report_background_exception(
-                        "router_status_worker.probe",
-                        error,
-                        details={"router_id": router_id},
-                    )
-                    probe_online, probe_address = False, ""
-                result = self._reachability.update(
-                    router_id=router_id,
-                    probe_online=probe_online,
-                    address=probe_address,
-                )
-
-                self.status_changed.emit(
-                    router_id,
-                    result.online,
-                    result.address,
-                )
-
-            self.cycle_completed.emit()
-
-            if self.is_paused():
-                continue
-
-            self._wake_event.wait(
-                self.interval_seconds
-            )
-
-    def _check_router(
-        self,
-        router: dict,
-    ) -> tuple[bool, str]:
-        # Локальный IP имеет приоритет.
-        local_value = str(
-            router.get("local_ip")
-            or ""
-        ).strip()
-
-        if local_value:
-            local_target = self._parse_target(
-                local_value,
-                default_scheme="http",
-            )
-
-            if (
-                local_target is not None
-                and self._check_local_target(
-                    *local_target
-                )
-            ):
-                scheme, host, port = local_target
-                return (
-                    True,
-                    f"{scheme}://{host}:{port}",
-                )
-
-        # KeenDNS нельзя проверять только открытием TCP-порта:
-        # порт принадлежит облачному прокси и может быть доступен
-        # при выключенном роутере.
-        keendns_value = str(
-            router.get("keendns")
-            or ""
-        ).strip()
-
-        if keendns_value:
-            targets = self._keendns_targets(
-                keendns_value
-            )
-
-            for scheme, host, port in targets:
-                if self._check_keendns_http(
-                    scheme,
-                    host,
-                    port,
-                ):
-                    return (
-                        True,
-                        f"{scheme}://{host}:{port}",
-                    )
-
-        return False, ""
-
-    def _check_local_target(
-        self,
-        scheme: str,
-        host: str,
-        port: int,
-    ) -> bool:
+        loop = QEventLoop()
+        scheduler = _StatusSchedule(self, loop)
+        self._wake.connect(scheduler.pump, Qt.ConnectionType.QueuedConnection)
+        scheduler.reschedule()
         try:
-            with socket.create_connection(
-                (host, port),
-                timeout=self.timeout_seconds,
-            ):
-                return True
-        except (OSError, socket.timeout):
-            # Если пользователь не указал порт, пробуем
-            # альтернативный стандартный веб-порт.
-            alternative = (
-                443 if port == 80 else 80
-            )
-
-            try:
-                with socket.create_connection(
-                    (host, alternative),
-                    timeout=self.timeout_seconds,
-                ):
-                    return True
-            except (OSError, socket.timeout):
-                return False
-
-    def _check_keendns_http(
-        self,
-        scheme: str,
-        host: str,
-        port: int,
-    ) -> bool:
-        connection = None
-
-        try:
-            if scheme == "https":
-                context = ssl.create_default_context()
-                connection = (
-                    http.client.HTTPSConnection(
-                        host,
-                        port=port,
-                        timeout=self.timeout_seconds,
-                        context=context,
-                    )
-                )
-            else:
-                connection = (
-                    http.client.HTTPConnection(
-                        host,
-                        port=port,
-                        timeout=self.timeout_seconds,
-                    )
-                )
-
-            connection.request(
-                "GET",
-                "/auth",
-                headers={
-                    "User-Agent": (
-                        "KeeneticManager/"
-                        "RouterStatusCheck"
-                    ),
-                    "Accept": "application/json",
-                    "Connection": "close",
-                },
-            )
-
-            response = connection.getresponse()
-            status = int(response.status)
-            response.read(65536)
-
-            if status in self.OFFLINE_STATUS_CODES:
-                return False
-
-            # 200 означает уже открытую/активную сессию. Для анонимного
-            # запроса настоящий Keenetic отвечает 401 и передаёт оба
-            # заголовка challenge. Ответ облачного прокси, редирект или
-            # обычный 401 без этих заголовков не подтверждает роутер.
-            if status == 200:
-                return True
-
-            if status == 401:
-                realm = str(
-                    response.getheader("X-NDM-Realm") or ""
-                ).strip()
-                challenge = str(
-                    response.getheader("X-NDM-Challenge") or ""
-                ).strip()
-                return bool(realm and challenge)
-
-            return False
-
-        except (
-            OSError,
-            socket.timeout,
-            ssl.SSLError,
-            http.client.HTTPException,
-        ):
-            return False
-
+            loop.exec()
         finally:
-            if connection is not None:
-                try:
-                    connection.close()
-                except OSError:
-                    pass
+            self._wake.disconnect(scheduler.pump)
+            scheduler.cancel()
+            scheduler.deleteLater()
+            # Destruct the manager and its sockets in their own thread.
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
-    def _keendns_targets(
-        self,
-        value: str,
-    ) -> list[tuple[str, str, int]]:
-        parsed = self._parse_target(
-            value,
-            default_scheme="https",
+
+class _StatusSchedule(QObject):
+    """State owned only by the Qt I/O thread; no global polling barrier."""
+
+    def __init__(self, worker: RouterStatusWorker, loop: QEventLoop) -> None:
+        super().__init__()
+        self._worker = worker
+        self._loop = loop
+        self._manager = QNetworkAccessManager(self)
+        self._manager.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self._tls = router_probe_tls()
+        self._due: dict[tuple[int, int], float] = {}
+        self._active: dict[tuple[int, int], RouterProbe] = {}
+        self._forced: set[tuple[int, int]] = set()
+        self._valid_until: dict[tuple[int, int], float] = {}
+        self._stale: set[tuple[int, int]] = set()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.pump)
+
+    def reschedule(self) -> None:
+        self._timer.start(0)
+
+    def cancel(self) -> None:
+        self._timer.stop()
+        for key in tuple(self._active):
+            self._cancel_probe(key)
+
+    def _cancel_probe(self, key: tuple[int, int]) -> None:
+        probe = self._active.pop(key)
+        probe.cancel()
+        probe.deleteLater()
+
+    @Slot()
+    def pump(self) -> None:
+        if self._worker._stop_event.is_set():
+            self.cancel()
+            self._loop.quit()
+            return
+        self._timer.stop()
+        profiles, paused, refresh = self._worker._snapshot()
+        now = time.monotonic()
+        for key in self._due.keys() - profiles.keys():
+            self._due.pop(key, None)
+            self._valid_until.pop(key, None)
+            self._stale.discard(key)
+            if key in self._active:
+                self._cancel_probe(key)
+        self._forced.intersection_update(profiles)
+        for key in profiles:
+            self._due.setdefault(key, now)
+
+        if refresh:
+            # A running probe is already a check for this manual request;
+            # do not launch a redundant second request for the same profile.
+            self._forced.update(profiles.keys() - self._active.keys())
+            for key in self._forced:
+                self._due[key] = now
+
+        for key, due in tuple(self._valid_until.items()):
+            if now >= due:
+                self._valid_until.pop(key)
+                self._set_stale(key, True)
+
+        # The earliest due profiles get the available slots. A quick result
+        # schedules only its own next poll, without waiting for other hosts.
+        ready = sorted(
+            (self._due[key], key)
+            for key in profiles
+            if key not in self._active and (not paused or key in self._forced)
         )
+        for due, key in ready:
+            if due > now or len(self._active) >= self._worker.MAX_PARALLEL:
+                break
+            self._forced.discard(key)
+            self._start_probe(key, profiles[key])
 
-        if parsed is None:
-            return []
+        deadlines = list(self._valid_until.values())
+        if len(self._active) < self._worker.MAX_PARALLEL:
+            deadlines.extend(
+                self._due[key]
+                for key in profiles
+                if key not in self._active and (not paused or key in self._forced)
+            )
+        if deadlines:
+            delay = math.ceil((min(deadlines) - time.monotonic()) * 1000)
+            self._timer.start(min(2**31 - 1, max(0, delay)))
 
-        _scheme, host, port = parsed
-
-        # KeenDNS всегда проверяется по HTTPS. Явный нестандартный порт
-        # сохраняем, иначе используем стандартный 443.
-        explicit_port = self._contains_explicit_port(
-            value
-        )
-        return [("https", host, port if explicit_port else 443)]
-
-    @staticmethod
-    def _parse_target(
-        value: str,
-        default_scheme: str,
-    ) -> tuple[str, str, int] | None:
-        text = value.strip()
-
-        if not text:
-            return None
-
-        if "://" not in text:
-            text = f"{default_scheme}://{text}"
-
-        parsed = urlparse(text)
-        scheme = (
-            parsed.scheme.lower()
-            if parsed.scheme
-            else default_scheme
-        )
-        host = str(
-            parsed.hostname
-            or ""
-        ).strip()
-
-        if not host:
-            return None
-
+    def _start_probe(self, key: tuple[int, int], profile: dict) -> None:
         try:
-            port = parsed.port
-        except ValueError:
-            port = None
+            probe = self._worker._new_probe(self._manager, profile, self._tls, self)
+            self._active[key] = probe
+            probe.finished.connect(lambda online, address: self._finish(key, online, address))
+            probe.start()
+        except Exception as error:
+            report_background_exception(
+                "router_status_worker.probe", error, details={"router_id": key[0]}
+            )
+            self._finish(key, False, "")
 
-        if port is None:
-            port = 443 if scheme == "https" else 80
+    def _set_stale(self, key: tuple[int, int], stale: bool) -> None:
+        if stale != (key in self._stale):
+            if stale:
+                self._stale.add(key)
+            else:
+                self._stale.discard(key)
+            if self._worker.is_current(*key):
+                self._worker.freshness_changed.emit(*key, stale)
 
-        return scheme, host, port
-
-    @staticmethod
-    def _contains_explicit_port(
-        value: str,
-    ) -> bool:
-        text = value.strip()
-
-        if "://" not in text:
-            text = f"//{text}"
-
-        parsed = urlparse(text)
-
-        try:
-            return parsed.port is not None
-        except ValueError:
-            return False
+    def _finish(self, key: tuple[int, int], online: bool, address: str) -> None:
+        if key in self._active:
+            self._cancel_probe(key)
+        now = time.monotonic()
+        self._due[key] = now + self._worker.interval_seconds
+        result = self._worker._result(key, online, address)
+        if result is not None:
+            if result.transient_failure_suppressed:
+                self._valid_until.pop(key, None)
+            else:
+                # Old red can be as misleading as old green when a poll stops
+                # producing results. Only a fresh confirmed observation renews it.
+                self._valid_until[key] = now + self._worker.freshness_seconds
+            self._set_stale(key, result.transient_failure_suppressed)
+            self._worker.observation.emit(*key, result.online, result.address)
+        self.reschedule()

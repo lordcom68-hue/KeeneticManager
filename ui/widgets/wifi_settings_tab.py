@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.network_values import wifi_interfaces
+
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -253,19 +255,7 @@ class WiFiSettingsNetworkCard(QFrame):
             )
         )
 
-    @staticmethod
-    def _interfaces(network: dict[str, Any]) -> list[str]:
-        raw = network.get("interfaces")
-        if isinstance(raw, list):
-            values = raw
-        else:
-            values = str(network.get("interface_id") or "").split(",")
-        result: list[str] = []
-        for value in values:
-            text = str(value or "").strip()
-            if text and text not in result:
-                result.append(text)
-        return result
+    _interfaces = staticmethod(wifi_interfaces)
 
     @staticmethod
     def _band_state_text(network: dict[str, Any]) -> str:

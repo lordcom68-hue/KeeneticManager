@@ -18,7 +18,7 @@ from core.app_profile import (
 from core.credential_store import CredentialStoreError
 from core.services.crash_report_service import get_crash_report_service
 from core.settings_migration import migrate_legacy_settings
-from ui.main_window import MainWindow
+from ui.main_window import MainWindow, create_application_settings
 from ui.theme import apply_application_theme
 from ui.window_icon_manager import install_window_icon_manager
 
@@ -71,7 +71,8 @@ def main() -> int:
     app.setWindowIcon(app_icon)
     install_window_icon_manager(app, app_icon)
 
-    apply_application_theme(app)
+    appearance = create_application_settings().value("workspace/appearance", "web")
+    apply_application_theme(app, "night" if appearance == "night" else "web")
 
     crash_reporter = get_crash_report_service()
     error_notifier = ApplicationErrorNotifier()

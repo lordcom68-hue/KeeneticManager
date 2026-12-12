@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ui.web_style import set_adaptive_style
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -109,7 +110,7 @@ class RouterMonitorActionPanel(QFrame):
         layout.addWidget(self.connect_button)
         layout.addWidget(self.disconnect_button)
 
-        self.setStyleSheet(
+        set_adaptive_style(self,
             """
             QFrame#routerMonitorActionPanel {
                 background: rgba(30, 41, 59, 87);
@@ -168,7 +169,7 @@ class RouterMonitorActionPanel(QFrame):
         text, color, action = self.STATE_DATA[normalized]
 
         self.status_label.setText(text)
-        self.status_dot.setStyleSheet(
+        set_adaptive_style(self.status_dot,
             f"background:{color}; border:none; border-radius:4px;"
         )
 

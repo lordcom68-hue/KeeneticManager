@@ -12,7 +12,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
             APP_VERSION,
         )
 
-        self.assertEqual(APP_VERSION, "1.0.14-rc1")
+        self.assertEqual(APP_VERSION, "1.1.0-rc1")
         self.assertEqual(APP_RELEASE_STATUS, "rc")
         self.assertEqual(APP_RELEASE_TRACK, "beta")
         root = Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
         installer = (
             root / "packaging" / "KeeneticManager.iss"
         ).read_text(encoding="utf-8")
-        self.assertIn("filevers=(1, 0, 14, 0)", version_info)
+        self.assertIn("filevers=(1, 1, 0, 0)", version_info)
         self.assertIn(f"FileVersion', '{APP_VERSION}'", version_info)
         self.assertIn(f"ProductVersion', '{APP_VERSION}'", version_info)
         self.assertIn(f'#define MyAppVersion "{APP_VERSION}"', installer)
@@ -92,7 +92,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
     def test_router_ordering_contract_is_present(self) -> None:
         from core.database import Database
 
-        self.assertEqual(Database.SCHEMA_VERSION, 280)
+        self.assertEqual(Database.SCHEMA_VERSION, 281)
         self.assertTrue(callable(getattr(Database, "set_router_order", None)))
 
         source_path = (
@@ -101,9 +101,12 @@ class ReleaseIntegrityTests(unittest.TestCase):
             / "main_window.py"
         )
         source = source_path.read_text(encoding="utf-8")
-        self.assertIn("RouterListWidget", source)
-        self.assertIn("router_order_changed", source)
+        sidebar = source_path.with_name("widgets") / "router_roster_sidebar.py"
+        roster = source_path.with_name("controllers") / "router_roster_controller.py"
+        self.assertIn("RouterListWidget", sidebar.read_text(encoding="utf-8"))
+        self.assertIn("router_order_changed.connect", source)
         self.assertIn("def save_router_order", source)
+        self.assertIn("database.set_router_order", roster.read_text(encoding="utf-8"))
 
     def test_dhcp_placeholder_tab_is_removed_and_journal_is_real(self) -> None:
         source = (
@@ -159,11 +162,15 @@ class ReleaseIntegrityTests(unittest.TestCase):
             / "controllers"
             / "router_connection_controller.py"
         )
-        main_source = main_window_path.read_text(encoding="utf-8")
+        ui_sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in main_window_path.parent.rglob("*.py")
+            if path != controller_path
+        )
         controller_source = controller_path.read_text(encoding="utf-8")
 
         self.assertEqual(
-            main_source.count("include_password=True"),
+            ui_sources.count("include_password=True"),
             0,
             "Главное окно не должно самостоятельно читать пароль",
         )
@@ -426,23 +433,23 @@ class ReleaseIntegrityTests(unittest.TestCase):
         )
 
     def test_main_window_populates_router_address_links(self) -> None:
-        source = (
-            Path(__file__).resolve().parents[1]
-            / "ui"
-            / "main_window.py"
+        ui = Path(__file__).resolve().parents[1] / "ui"
+        header = (ui / "widgets" / "router_header.py").read_text(encoding="utf-8")
+        presenter = (
+            ui / "controllers" / "monitoring_dashboard_presenter.py"
         ).read_text(encoding="utf-8")
 
         self.assertIn(
             "RouterAddressLinks",
-            source,
+            header,
         )
         self.assertIn(
-            "self.router_address_links.set_addresses",
-            source,
+            "router_address_links.set_addresses",
+            presenter,
         )
         self.assertIn(
-            "self.router_address_links.clear_addresses",
-            source,
+            "router_address_links.clear_addresses",
+            presenter,
         )
 
 

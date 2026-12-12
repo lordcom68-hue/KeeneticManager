@@ -1,0 +1,7 @@
+{
+  "storage_namespace": "KeeneticManager-Preview",
+  "settings_organization": "KeeneticManagerPreview",
+  "settings_application": "KeeneticManager-Preview",
+  "router_credential_service": "KeeneticManager.Preview.Router.Admin",
+  "smb_credential_service": "KeeneticManager.Preview.SMB"
+}

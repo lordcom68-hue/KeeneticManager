@@ -34,9 +34,7 @@ class RouterConnectionController:
             paused=(not window.reachability_checks_enabled),
             parent=window,
         )
-        self.status_worker.status_changed.connect(
-            window.router_reachability_changed
-        )
+        self.status_worker.observation.connect(window.router_observation)
 
     def start_status_worker(self, routers: list[dict]) -> None:
         self.status_worker.set_routers(routers)
@@ -146,20 +144,16 @@ class RouterConnectionController:
     ) -> None:
         del checked
         window = self.window
-        if not self.monitors:
-            if announce:
-                window.statusBar().showMessage(
-                    "Нет подключённых роутеров", 3000
-                )
-            return
-
+        check_saved = bool(window.routers and window.reachability_checkbox.isChecked())
+        if check_saved:
+            self.status_worker.request_refresh()
         for monitor in self.monitors.values():
             monitor.request_refresh()
         if announce:
             window.statusBar().showMessage(
-                "Запрошено обновление подключённых роутеров",
-                3000,
-            )
+                "Запрошена проверка сохранённых роутеров" if check_saved else
+                ("Запрошено обновление подключённых роутеров" if self.monitors
+                 else "Проверка доступности приостановлена"), 3000)
 
     def refresh_selected(self) -> None:
         window = self.window
@@ -347,7 +341,10 @@ class RouterConnectionController:
                 str(error),
             )
 
-        if result.success:
+        if connection_state == "authentication_required":
+            window.connection_results.pop(router_id, None)
+            window.update_router_item_status(router_id, True)
+        elif result.success:
             window.update_router_item_status(router_id, True)
             window.connection_results[router_id] = result
             resolve_pending = getattr(
@@ -409,7 +406,7 @@ class RouterConnectionController:
             if callable(cancel_pending):
                 cancel_pending(router_id)
             window.set_router_monitor_ui_state("reconnecting")
-            window.status_label.setText("● Offline")
+            window.status_label.setText("● Нет соединения")
             window.connected_address_label.setText(
                 "Фактический адрес: —\nПодключение: —"
             )
@@ -501,35 +498,25 @@ class RouterConnectionController:
         if not window.reachability_checkbox.isChecked():
             return
 
+        router = window.router_profiles_by_id.get(router_id)
+        if router is None:
+            return
         previous = window.router_reachability.get(router_id)
-        authenticated_result = window.connection_results.get(router_id)
-        authenticated_online = bool(
-            authenticated_result is not None
-            and getattr(authenticated_result, "success", False)
-        )
-        previous_effective = bool(previous is True or authenticated_online)
+        if previous is is_online and window.router_reachable_address.get(router_id, "") == checked_address:
+            return
         window.router_reachability[router_id] = is_online
-
         if checked_address:
             window.router_reachable_address[router_id] = checked_address
         else:
             window.router_reachable_address.pop(router_id, None)
-
-        window.update_router_item_status(
-            router_id,
-            bool(is_online or authenticated_online),
-        )
-        effective_online = bool(is_online or authenticated_online)
-        if previous_effective == effective_online:
+        # A historical full snapshot is not fresher than a completed probe,
+        # especially when automatic session polling is paused.
+        window.update_router_item_status(router_id, is_online)
+        if previous is is_online:
             return
 
-        router = window.database.get_router(router_id)
-        if router is not None:
-            state_text = "доступен" if effective_online else "недоступен"
-            window.statusBar().showMessage(
-                f"Роутер «{router['name']}» {state_text}",
-                3000,
-            )
+        state_text = "доступен" if is_online else "недоступен с этого ПК"
+        window.statusBar().showMessage(f"Роутер «{router['name']}» {state_text}", 3000)
 
     def refresh_statuses(self) -> None:
         self.status_worker.set_routers(self.window.routers)
@@ -552,8 +539,8 @@ class RouterConnectionController:
         if monitor is not None:
             self.stopping_monitors[router_id] = monitor
 
+        window.connection_results.pop(router_id, None)
         if window.get_selected_router_id() == router_id:
-            window.connection_results.pop(router_id, None)
             window.clear_router_state()
             window.status_label.setText("● Не подключён")
             window.connected_address_label.setText(

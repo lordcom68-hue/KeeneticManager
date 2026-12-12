@@ -287,6 +287,50 @@ class RouterUpdateServiceTests(unittest.TestCase):
         )
         self.assertEqual(result.details["available_version"], "5.01.C.4.0-1")
 
+    def test_install_accepts_ready_response_on_last_poll(self) -> None:
+        client = FakeClient()
+        client.transport = FakeTransport([
+            FakeResponse({"continued": True}),
+            FakeResponse({"continued": True}),
+            FakeResponse({"continued": False, "firmware": {"version": "5.2"}}),
+            FakeResponse([{"parse": {"prompt": "(config)"}}]),
+        ])
+        service = RouterUpdateService(client, sleep=lambda _: None)
+        service.COMPONENT_LIST_MAX_POLLS = 2
+        result = service.install_update("stable")
+
+        self.assertTrue(result.accepted)
+        self.assertEqual(result.details["available_version"], "5.2")
+        self.assertEqual(client.transport.requests[-1]["endpoint"], "components/commit")
+
+    def test_install_does_not_commit_a_still_pending_list(self) -> None:
+        client = FakeClient()
+        client.transport = FakeTransport([FakeResponse({"continued": True}) for _ in range(3)])
+        service = RouterUpdateService(client, sleep=lambda _: None)
+        service.COMPONENT_LIST_MAX_POLLS = 2
+        result = service.install_update("stable")
+
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.details["stage"], "list_wait")
+        self.assertNotIn("components/commit",
+                         [request["endpoint"] for request in client.transport.requests])
+
+    def test_check_accepts_ready_response_on_last_poll(self) -> None:
+        client = FakeClient()
+        client.query_results = [
+            (True, {"checking": True}, ""),
+            (True, {"checking": True}, ""),
+            (True, self.update_payload(), ""),
+        ]
+        service = RouterUpdateService(client, sleep=lambda _: None)
+        service.UPDATE_CHECK_MAX_POLLS = 2
+        success, message, info = service.check_for_updates()
+
+        self.assertTrue(success, message)
+        self.assertFalse(info["checking"])
+        self.assertTrue(info["update_available"])
+        self.assertEqual(len(client.query_calls), 3)
+
     def test_lost_commit_response_is_expected_reboot_not_hard_failure(self) -> None:
         client = FakeClient()
         client.transport = FakeTransport(

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QApplication
 
 from core.connection_worker import RouterMonitor
 from core.router_status_worker import RouterStatusWorker
@@ -106,16 +110,25 @@ class CountingStatusWorker(RouterStatusWorker):
         self.check_count = 0
         self.check_event = threading.Event()
 
-    def _check_router(self, router: dict) -> tuple[bool, str]:
-        del router
-        self.check_count += 1
-        self.check_event.set()
-        return True, "http://router"
+    def _new_probe(self, _manager, _profile, _tls, parent):
+        worker = self
+
+        class CountingProbe(QObject):
+            finished = Signal(bool, str)
+
+            def start(self):
+                worker.check_count += 1
+                worker.check_event.set()
+                self.finished.emit(True, "http://router")
+
+            def cancel(self):
+                pass
+
+        return CountingProbe(parent)
 
 
 class ExplodingStatusWorker(RouterStatusWorker):
-    def _check_router(self, router: dict) -> tuple[bool, str]:
-        del router
+    def _new_probe(self, _manager, _profile, _tls, _parent):
         raise RuntimeError("synthetic probe failure")
 
 
@@ -487,6 +500,10 @@ class RouterMonitorSchedulingTests(unittest.TestCase):
 
 
 class ReachabilitySchedulingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
     def stop_worker(self, worker: RouterStatusWorker) -> None:
         worker.stop()
         self.assertTrue(worker.wait(3000))
@@ -535,8 +552,8 @@ class ReachabilitySchedulingTests(unittest.TestCase):
             timeout_seconds=0.5,
             paused=True,
         )
-        worker.status_changed.connect(
-            lambda _router_id, online, _address: (
+        worker.observation.connect(
+            lambda _router_id, _generation, online, _address: (
                 statuses.append(bool(online)),
                 received.set(),
             ),
