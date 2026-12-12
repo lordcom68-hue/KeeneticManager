@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 from ui.web_style import DAY, WEB_OVERRIDES, daytime
+from ui.widgets.router_window_style import ROUTER_WINDOW_STYLE
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory
 
@@ -675,7 +678,7 @@ def build_application_palette(mode: str = "night") -> QPalette:
     palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["text_secondary"]))
     palette.setColor(QPalette.ColorRole.BrightText, QColor(colors["danger"]))
     palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["accent_strong"]))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#143e54" if mode == "web" else "#ffffff"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
     palette.setColor(QPalette.ColorRole.Link, QColor(colors["accent"]))
     palette.setColor(QPalette.ColorRole.LinkVisited, QColor(colors["purple"]))
     palette.setColor(QPalette.ColorRole.Mid, QColor(colors["border"]))
@@ -693,20 +696,36 @@ def build_application_palette(mode: str = "night") -> QPalette:
     return palette
 
 
-def apply_application_theme(app: QApplication, mode: str = "night") -> None:
-    """Apply the stable project theme independently of the Windows theme."""
-    app.setProperty("kmAppearance", mode)
-    fusion = QStyleFactory.create("Fusion") if app.style().objectName().lower() != "fusion" else None
-    if fusion is not None:
-        app.setStyle(fusion)
-    app.setFont(QFont("Segoe UI", 10))
-    app.setPalette(build_application_palette(mode))
+@lru_cache(maxsize=2)
+def _application_stylesheet(mode: str) -> str:
     source = APPLICATION_STYLESHEET + WORKSPACE_STYLE
-    app.setStyleSheet(daytime(source) + WEB_OVERRIDES if mode == "web" else source)
+    if mode == "web":
+        return daytime(source) + WEB_OVERRIDES + daytime(ROUTER_WINDOW_STYLE)
+    return source + ROUTER_WINDOW_STYLE
+
+
+def apply_application_theme(app: QApplication, mode: str = "night") -> None:
+    """Apply the project theme without recreating Qt's native style on toggles."""
+    if app.property("kmAppearance") == mode:
+        return
+
+    if app.property("kmAppearance") is None:
+        # QApplication.style() becomes an anonymous stylesheet proxy as soon
+        # as QSS is installed, so its objectName() cannot identify Fusion.
+        fusion = QStyleFactory.create("Fusion")
+        if fusion is not None:
+            app.setStyle(fusion)
+        app.setFont(QFont("Segoe UI", 10))
+
+    app.setProperty("kmAppearance", mode)
+    app.setPalette(build_application_palette(mode))
+    app.setStyleSheet(_application_stylesheet(mode))
     for widget in app.allWidgets():
         original = widget.property("kmBaseStyle")
         if isinstance(original, str):
-            widget.setStyleSheet(daytime(original) if mode == "web" else original)
+            css = daytime(original) if mode == "web" else original
+            if widget.styleSheet() != css:
+                widget.setStyleSheet(css)
 
 
 WORKSPACE_STYLE = """

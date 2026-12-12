@@ -1,0 +1,106 @@
+Unicode true
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+CRCCheck force
+!include "MUI2.nsh"
+!include "x64.nsh"
+Name "Keenetic Manager Preview"
+OutFile "@OUTPUT@"
+InstallDir "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
+VIProductVersion "@NUMERIC_DOTS@"
+VIAddVersionKey /LANG=1049 "LegalCopyright" "See bundled licenses"
+VIAddVersionKey /LANG=1049 "ProductName" "Keenetic Manager Preview"
+VIAddVersionKey /LANG=1049 "FileDescription" "Keenetic Manager Preview @VERSION@ Setup"
+VIAddVersionKey /LANG=1049 "FileVersion" "@VERSION@"
+VIAddVersionKey /LANG=1049 "ProductVersion" "@VERSION@"
+!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KeeneticManagerPreview-0ED736D4-1583-49B3-B643-367A862C8430"
+!define MUI_ICON "@ICON@"
+!define MUI_UNICON "@ICON@"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "Russian"
+
+; Do not traverse reparse points during upgrade cleanup of our previous wheel metadata.
+!macro SkipReparse PATH EXIT_LABEL
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i .r8'
+  ${If} $8 != -1
+    IntOp $9 $8 & 0x400
+    ${If} $9 != 0
+      Goto ${EXIT_LABEL}
+    ${EndIf}
+  ${EndIf}
+!macroend
+!macro DeleteKnownQtFile PATH NAME
+  !insertmacro SkipReparse "${PATH}" "${NAME}"
+  Delete "${PATH}"
+  ${NAME}:
+!macroend
+!macro RemovePreviousQtWheel DIST
+  !define LEGACY "$INSTDIR\runtime\Lib\site-packages\${DIST}-6.11.1.dist-info"
+  !insertmacro SkipReparse "${LEGACY}" "done_${DIST}"
+  !insertmacro DeleteKnownQtFile "${LEGACY}\METADATA" "metadata_${DIST}"
+  !insertmacro DeleteKnownQtFile "${LEGACY}\WHEEL" "wheel_${DIST}"
+  !insertmacro DeleteKnownQtFile "${LEGACY}\entry_points.txt" "entry_${DIST}"
+  !insertmacro DeleteKnownQtFile "${LEGACY}\top_level.txt" "top_${DIST}"
+  !insertmacro SkipReparse "${LEGACY}\licenses" "done_${DIST}"
+  !insertmacro DeleteKnownQtFile "${LEGACY}\licenses\LicenseRef-Qt-Commercial.txt" "license_${DIST}"
+  RMDir "${LEGACY}\licenses"
+  RMDir "${LEGACY}"
+  done_${DIST}:
+  !undef LEGACY
+!macroend
+Function RemovePreviousQtMetadata
+  !insertmacro SkipReparse "$LOCALAPPDATA" done
+  !insertmacro SkipReparse "$LOCALAPPDATA\Programs" done
+  !insertmacro SkipReparse "$INSTDIR" done
+  !insertmacro SkipReparse "$INSTDIR\runtime" done
+  !insertmacro SkipReparse "$INSTDIR\runtime\Lib" done
+  !insertmacro SkipReparse "$INSTDIR\runtime\Lib\site-packages" done
+  !insertmacro RemovePreviousQtWheel pyside6
+  !insertmacro RemovePreviousQtWheel pyside6_addons
+  !insertmacro RemovePreviousQtWheel pyside6_essentials
+  !insertmacro RemovePreviousQtWheel shiboken6
+  done:
+FunctionEnd
+
+Function .onInit
+  ${IfNot} ${IsNativeAMD64}
+    MessageBox MB_ICONSTOP "Эта сборка предназначена для Windows x64."
+    Abort
+  ${EndIf}
+  SetShellVarContext current
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
+  SetRegView 64
+FunctionEnd
+Function un.onInit
+  SetShellVarContext current
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
+  SetRegView 64
+FunctionEnd
+Section "Keenetic Manager Preview"
+  SetOutPath "$INSTDIR"
+  SetOverwrite on
+  File /r "@PAYLOAD@/*"
+  Call RemovePreviousQtMetadata
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\Keenetic Manager Preview.lnk" "$INSTDIR\KeeneticManager.exe"
+  WriteRegStr HKCU "${KEY}" "DisplayName" "Keenetic Manager Preview"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "@VERSION@"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\KeeneticManager.exe"
+  WriteRegStr HKCU "${KEY}" "Publisher" "Keenetic Manager"
+  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+  WriteRegDWORD HKCU "${KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+SectionEnd
+Section "Uninstall"
+  SetOutPath "$TEMP"
+  Delete "$SMPROGRAMS\Keenetic Manager Preview.lnk"
+  DeleteRegKey HKCU "${KEY}"
+@UNINSTALL@
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+SectionEnd

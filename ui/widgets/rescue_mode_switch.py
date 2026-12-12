@@ -154,7 +154,7 @@ class RescueModeSwitch(QFrame):
             QPushButton#rescuerModeButton:hover:enabled,
             QPushButton#rescuedModeButton:hover:enabled,
             QPushButton#mixedModeButton:hover:enabled {
-                color: #ffffff;
+                color: #f8fafc;
                 background: rgba(96, 165, 250, 28);
                 border-color: #60a5fa;
             }

@@ -1,7 +1,7 @@
-"""Window-local styles layered on top of the shared application theme."""
+"""Router workspace styles composed with the application stylesheet."""
 
 ROUTER_WINDOW_STYLE = """
-QToolButton#routerHeaderAction {
+QMainWindow#routerWorkspaceWindow QToolButton#routerHeaderAction {
     color: #cbd5e1;
     background: transparent;
     border: 1px solid palette(mid);
@@ -10,64 +10,64 @@ QToolButton#routerHeaderAction {
     font-weight: 600;
 }
 
-QToolButton#routerHeaderAction:hover:enabled {
-    color: #ffffff;
+QMainWindow#routerWorkspaceWindow QToolButton#routerHeaderAction:hover:enabled {
+    color: #f8fafc;
     background: rgba(96, 165, 250, 31);
     border-color: #60a5fa;
 }
 
-QToolButton#routerHeaderAction:disabled {
+QMainWindow#routerWorkspaceWindow QToolButton#routerHeaderAction:disabled {
     color: #64748b;
     background: transparent;
     border-color: rgba(100, 116, 139, 89);
 }
 
-QPushButton#routerEditButton,
-QPushButton#routerDeleteButton {
+QMainWindow#routerWorkspaceWindow QPushButton#routerEditButton,
+QMainWindow#routerWorkspaceWindow QPushButton#routerDeleteButton {
     background: transparent;
     border: 1px solid palette(mid);
     border-radius: 8px;
     font-weight: 600;
 }
 
-QPushButton#routerEditButton:hover:enabled {
+QMainWindow#routerWorkspaceWindow QPushButton#routerEditButton:hover:enabled {
     background: rgba(96, 165, 250, 26);
     border-color: #60a5fa;
 }
 
-QPushButton#routerDeleteButton:hover:enabled {
+QMainWindow#routerWorkspaceWindow QPushButton#routerDeleteButton:hover:enabled {
     color: #fecdd3;
     background: rgba(251, 113, 133, 26);
     border-color: #fb7185;
 }
 
-QLabel#routerTitle {
+QMainWindow#routerWorkspaceWindow QLabel#routerTitle {
     font-size: 26px;
     font-weight: 700;
 }
 
-QLabel#statusLabel {
+QMainWindow#routerWorkspaceWindow QLabel#statusLabel {
     font-size: 16px;
     font-weight: 600;
 }
 
-QLabel#cardTitle {
+QMainWindow#routerWorkspaceWindow QLabel#cardTitle {
     font-size: 13px;
     font-weight: 600;
 }
 
-QLabel#metricValue {
+QMainWindow#routerWorkspaceWindow QLabel#metricValue {
     font-size: 20px;
     font-weight: 700;
 }
 
-QFrame#systemMetricChip {
+QMainWindow#routerWorkspaceWindow QFrame#systemMetricChip {
     background: rgba(30, 41, 59, 66);
     border: 1px solid rgba(100, 116, 139, 89);
     border-radius: 10px;
 }
 
-QLabel#systemMetricTitle {
+QMainWindow#routerWorkspaceWindow QLabel#systemMetricTitle {
     color: #94a3b8;
     font-size: 12px;
     font-weight: 600;
@@ -75,7 +75,7 @@ QLabel#systemMetricTitle {
     background: transparent;
 }
 
-QLabel#systemMetricValue {
+QMainWindow#routerWorkspaceWindow QLabel#systemMetricValue {
     color: palette(text);
     font-size: 19px;
     font-weight: 700;
@@ -83,8 +83,8 @@ QLabel#systemMetricValue {
     background: transparent;
 }
 
-QProgressBar#cpuMetricProgress,
-QProgressBar#memoryMetricProgress {
+QMainWindow#routerWorkspaceWindow QProgressBar#cpuMetricProgress,
+QMainWindow#routerWorkspaceWindow QProgressBar#memoryMetricProgress {
     min-height: 5px;
     max-height: 5px;
     border: none;
@@ -92,99 +92,99 @@ QProgressBar#memoryMetricProgress {
     background: rgba(100, 116, 139, 64);
 }
 
-QProgressBar {
+QMainWindow#routerWorkspaceWindow QProgressBar {
     min-height: 18px;
     text-align: center;
 }
 
-QPushButton {
+QMainWindow#routerWorkspaceWindow QPushButton {
     min-height: 30px;
 }
 
-QLineEdit,
-QComboBox {
+QMainWindow#routerWorkspaceWindow QLineEdit,
+QMainWindow#routerWorkspaceWindow QComboBox {
     min-height: 28px;
 }
 
-QFrame#internetConnectionCard {
+QMainWindow#routerWorkspaceWindow QFrame#internetConnectionCard {
     border: 1px solid palette(mid);
     border-radius: 10px;
 }
 
-QLabel#internetCardTitle {
+QMainWindow#routerWorkspaceWindow QLabel#internetCardTitle {
     font-size: 17px;
     font-weight: 700;
 }
 
-QLabel#internetStatusOnline {
+QMainWindow#routerWorkspaceWindow QLabel#internetStatusOnline {
     font-size: 14px;
     font-weight: 600;
 }
 
-QLabel#emptyInternetState {
+QMainWindow#routerWorkspaceWindow QLabel#emptyInternetState {
     font-size: 16px;
     font-weight: 600;
     min-height: 52px;
 }
 
-QFrame#detailedConnectionCard {
+QMainWindow#routerWorkspaceWindow QFrame#detailedConnectionCard {
     border: 1px solid palette(mid);
     border-radius: 12px;
 }
 
-QLabel#connectionRoleTitle {
+QMainWindow#routerWorkspaceWindow QLabel#connectionRoleTitle {
     font-size: 19px;
     font-weight: 700;
 }
 
-QLabel#connectionInterfaceTitle {
+QMainWindow#routerWorkspaceWindow QLabel#connectionInterfaceTitle {
     font-size: 14px;
 }
 
-QLabel#connectionStatusOnline {
+QMainWindow#routerWorkspaceWindow QLabel#connectionStatusOnline {
     font-weight: 700;
 }
 
-QLabel#connectionStatusOffline {
+QMainWindow#routerWorkspaceWindow QLabel#connectionStatusOffline {
     font-weight: 700;
 }
 
-QLabel#connectionFieldName {
+QMainWindow#routerWorkspaceWindow QLabel#connectionFieldName {
     font-weight: 600;
 }
 
-QFrame#wifiNetworkCard,
-QFrame#wifiSettingsNetworkCard {
+QMainWindow#routerWorkspaceWindow QFrame#wifiNetworkCard,
+QMainWindow#routerWorkspaceWindow QFrame#wifiSettingsNetworkCard {
     border: 1px solid palette(mid);
     border-radius: 10px;
 }
 
-QFrame#wifiClientCard {
+QMainWindow#routerWorkspaceWindow QFrame#wifiClientCard {
     border: 1px solid palette(mid);
     border-radius: 8px;
 }
 
-QLabel#wifiGroupTitle {
+QMainWindow#routerWorkspaceWindow QLabel#wifiGroupTitle {
     font-size: 17px;
     font-weight: 700;
 }
 
-QLabel#wifiSsidTitle {
+QMainWindow#routerWorkspaceWindow QLabel#wifiSsidTitle {
     font-size: 15px;
 }
 
-QLabel#wifiClientsTitle,
-QLabel#wifiClientName {
+QMainWindow#routerWorkspaceWindow QLabel#wifiClientsTitle,
+QMainWindow#routerWorkspaceWindow QLabel#wifiClientName {
     font-size: 14px;
     font-weight: 700;
 }
 
-QLabel#wifiFieldName {
+QMainWindow#routerWorkspaceWindow QLabel#wifiFieldName {
     font-weight: 600;
 }
 
-QLabel#settingsDisconnectedLabel,
-QLabel#routerDisconnectedLabel {
+QMainWindow#routerWorkspaceWindow QLabel#settingsDisconnectedLabel,
+QMainWindow#routerWorkspaceWindow QLabel#routerDisconnectedLabel {
     font-size: 14px;
     font-weight: 400;
 }

@@ -77,6 +77,7 @@ class RouterRosterController:
             window.routers = []
 
         window.router_profiles_by_id = {int(router["id"]): router for router in window.routers}
+        window.availability_controller.set_profiles(window.router_profiles_by_id)
         self._search_text_by_id = {
             router_id: self._search_text(router)
             for router_id, router in window.router_profiles_by_id.items()
@@ -196,7 +197,7 @@ class RouterRosterController:
         rid = int(profile["id"])
         # An auth failure is actionable and different from an unreachable host.
         auth = window.last_monitor_results.get(rid)
-        if state in {"online", "checking"} and rid in window.stale_router_reachability:
+        if state in {"online", "offline", "checking"} and rid in window.stale_router_reachability:
             state = "stale"
         elif (
             state in {"online", "checking"}
@@ -516,6 +517,7 @@ class RouterRosterController:
     ) -> None:
         window = self.window
         window.router_connection_controller.router_selected(current, previous)
+        window.availability_controller.select(current.data(window.ROUTER_ID_ROLE) if current else None)
         if current is not None and persist_selection:
             window.settings.setValue(
                 "workspace/last_router_id", current.data(window.ROUTER_ID_ROLE)

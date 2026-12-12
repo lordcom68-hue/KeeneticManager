@@ -44,6 +44,10 @@ class RouterStatusWorker(QThread):
         self._stop_event = threading.Event()
         self._reachability = ReachabilityTracker(failure_threshold=3)
 
+    @property
+    def freshness_seconds(self) -> float:
+        return self.interval_seconds + 2 * self.timeout_seconds
+
     def set_routers(self, routers: list[dict]) -> None:
         current = [
             {k: r.get(k) for k in ("id", "local_ip", "keendns", "connection_mode")}
@@ -249,13 +253,12 @@ class _StatusSchedule(QObject):
         self._due[key] = now + self._worker.interval_seconds
         result = self._worker._result(key, online, address)
         if result is not None:
-            if online:
-                # Without a new observation, never present old green forever.
-                self._valid_until[key] = (
-                    now + self._worker.interval_seconds + 2 * self._worker.timeout_seconds
-                )
-            else:
+            if result.transient_failure_suppressed:
                 self._valid_until.pop(key, None)
+            else:
+                # Old red can be as misleading as old green when a poll stops
+                # producing results. Only a fresh confirmed observation renews it.
+                self._valid_until[key] = now + self._worker.freshness_seconds
             self._set_stale(key, result.transient_failure_suppressed)
             self._worker.observation.emit(*key, result.online, result.address)
         self.reschedule()

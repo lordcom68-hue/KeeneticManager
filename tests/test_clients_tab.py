@@ -238,6 +238,36 @@ class ClientsTabTests(unittest.TestCase):
         finally:
             tab.close()
 
+    def test_collapsed_card_only_renders_details_when_opened(self) -> None:
+        client = {"mac": "02:00:00:00:04:02", "name": "Example", "ip": "192.0.2.42"}
+        card = ClientCard(client)
+        grid = card.property_grid.grid
+
+        def rendered_text():
+            return {grid.itemAt(i).widget().text() for i in range(grid.count())}
+
+        try:
+            card.show()
+            self.assertFalse(card.property_grid.has_items())
+            self.assertEqual(card.property_grid.grid.count(), 0)
+
+            card.update_client(dict(client, ip="192.0.2.43"))
+            self.assertEqual(card.property_grid.grid.count(), 0)
+            card.toggle_button.click()
+            self.app.processEvents()
+            self.assertTrue(card.extra_widget.isVisible())
+            self.assertIn("192.0.2.43", rendered_text())
+
+            card.update_client(dict(client, ip="192.0.2.44"))
+            self.assertIn("192.0.2.44", rendered_text())
+            card.toggle_button.click()
+            self.app.processEvents()
+            self.assertTrue(card.extra_widget.isHidden())
+            self.assertEqual(card.property_grid.grid.count(), 0)
+        finally:
+            card._expanded_states.pop(card.client_key, None)
+            card.close()
+
     def test_selected_client_actions_survive_refresh(self) -> None:
         tab = ClientsTab()
         messages: list[str] = []

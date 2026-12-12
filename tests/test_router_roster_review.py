@@ -258,8 +258,11 @@ class RealWorkspaceTests(unittest.TestCase):
     def test_select_restore_visual_theme_and_navigation(self):
         self.win.select_router_by_id(self.office_id)
         self.assertEqual(int(self.ini.value("workspace/last_router_id")), self.office_id)
-        self.win.toggle_workspace_theme()
+        with patch.object(self.ini, "sync", wraps=self.ini.sync) as sync:
+            self.win.workspace.appearance.click()
+            sync.assert_not_called()
         self.assertEqual(self.ini.value("workspace/appearance"), "night")
+        self.assertEqual(self.win.workspace.appearance.text(), "Светлая тема")
         for section in range(len(SECTIONS)):
             self.win.workspace.group.button(section).click()
             self.assertEqual(self.win.tabs.currentIndex(), section)

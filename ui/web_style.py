@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor, QPalette
+from PySide6.QtWidgets import QApplication, QStyledItemDelegate
 
 # Paired design tokens. The source styles keep their historical night values;
 # deriving the day stylesheet here also covers dynamically created device cards.
@@ -28,20 +30,27 @@ DAY = {
     "#283548": "#dce2e6",
     "#334155": "#cbd4da",
     "#475569": "#93a5b0",
-    "#64748b": "#657580",
+    "#64748b": "#586975",
     "#94a3b8": "#556671",
     "#cbd5e1": "#364b59",
     "#dbeafe": "#124c69",
     "#e2e8f0": "#233d4c",
     "#f1f5f9": "#23323b",
     "#f8fafc": "#192d39",
-    "#60a5fa": "#007fbb",
+    "#60a5fa": "#006b9d",
     "#3b82f6": "#007ab8",
-    "#34d399": "#008758",
+    "#34d399": "#006d49",
     "#fbbf24": "#926000",
     "#fb7185": "#bd3945",
     "#a78bfa": "#7656ae",
     "#bfdbfe": "#006a9f",
+    # Pale night text on the active mode and client badges needs dark ink by day.
+    "#d1fae5": "#07583d",
+    "#fef3c7": "#714900",
+    "#6ee7b7": "#075e40",
+    "#93c5fd": "#0b557b",
+    "#c4b5fd": "#55418a",
+    "#f9a8d4": "#852c61",
     "#fda4af": "#a72b39",
     "#fecdd3": "#95242f",
     "#050914": "#c5d0d8",
@@ -67,6 +76,24 @@ def web_mode() -> bool:
     return app is not None and app.property("kmAppearance") == "web"
 
 
+def surface_color(night: str, *, light: str | None = None) -> QColor:
+    """Resolve ink at paint time; custom painters bypass Qt stylesheets."""
+    return QColor((light or DAY.get(night, night)) if web_mode() else night)
+
+
+class SemanticItemDelegate(QStyledItemDelegate):
+    """Keep cached model colors intact when a previously populated view changes theme."""
+
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        if web_mode():
+            brush = index.data(Qt.ItemDataRole.ForegroundRole)
+            if isinstance(brush, QBrush) and brush.style() == Qt.BrushStyle.SolidPattern:
+                night = brush.color().name()
+                if night in DAY:
+                    option.palette.setColor(QPalette.ColorRole.Text, QColor(DAY[night]))
+
+
 def set_adaptive_style(widget, css: str) -> None:
     widget.setProperty("kmBaseStyle", css)
     stylesheet = daytime(css) if web_mode() else css
@@ -79,7 +106,8 @@ QTabBar::tab:selected, QPushButton#journalCornerTab:checked {
     color: #006c9f; border-bottom: 3px solid #009cdd; background: #e8f5fc;
 }
 QListView::item:selected, QTreeView::item:selected, QTableView::item:selected,
-QComboBox QAbstractItemView, QMenu::item:selected { color: #13394f; }
+QMenu::item:selected { color: #13394f; }
+QComboBox QAbstractItemView { color: #23323b; selection-color: #13394f; }
 QPushButton:hover:enabled, QToolButton:hover:enabled, QCheckBox:hover:enabled,
 QRadioButton:hover:enabled { color: #005d89; }
 QPushButton:default, QPushButton#primaryButton, QPushButton#primaryButton:hover,

@@ -37,6 +37,7 @@ from ui.controllers.monitoring_dashboard_presenter import (
     percentage_value,
     show_router_information,
 )
+from ui.controllers.router_availability_controller import RouterAvailabilityController
 from ui.controllers.router_connection_controller import (
     RouterConnectionController,
 )
@@ -65,7 +66,7 @@ from ui.dialogs.wireless_isp_dialog import (
     WirelessIspCreationDialog,
 )
 from ui.theme import apply_application_theme
-from ui.web_style import set_adaptive_style, web_mode
+from ui.web_style import web_mode
 from ui.widgets.clients_tab import ClientsTab
 from ui.widgets.connection_card import ConnectionCard
 from ui.widgets.internet_tab import InternetTab
@@ -77,7 +78,6 @@ from ui.widgets.router_list import (
     ROUTER_STATUS_ROLE as ROUTER_LIST_STATUS_ROLE,
 )
 from ui.widgets.router_roster_sidebar import RouterRosterSidebar
-from ui.widgets.router_window_style import ROUTER_WINDOW_STYLE
 from ui.widgets.wifi_settings_tab import WiFiSettingsTab
 from ui.widgets.workspace import FleetOverview, Workspace
 
@@ -185,6 +185,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        self.setObjectName("routerWorkspaceWindow")
 
         self.database = Database()
         self.settings = create_application_settings()
@@ -272,6 +273,12 @@ class MainWindow(QMainWindow):
         self.router_monitors = self.router_connection_controller.monitors
         self.stopping_router_monitors = self.router_connection_controller.stopping_monitors
         self.router_status_worker = self.router_connection_controller.status_worker
+        self.availability_controller = RouterAvailabilityController(
+            self,
+            self.database.availability_history,
+            enabled=self.reachability_checks_enabled,
+            freshness_seconds=self.router_status_worker.freshness_seconds,
+        )
         freshness_changed = getattr(self.router_status_worker, "freshness_changed", None)
         if freshness_changed is not None:
             freshness_changed.connect(self.router_freshness_changed)
@@ -336,7 +343,6 @@ class MainWindow(QMainWindow):
         self.journal_tab_button.hide()
         self.setCentralWidget(self.workspace)
         self.set_router_content_connected(False)
-        set_adaptive_style(self, ROUTER_WINDOW_STYLE)
         self.statusBar().showMessage("Готово")
 
     def _create_router_sidebar(self) -> None:
@@ -361,6 +367,7 @@ class MainWindow(QMainWindow):
         self.refresh_interval_combo = sidebar.refresh_interval_combo
         self.router_action_panel = sidebar.router_action_panel
         self.poll_options = sidebar.poll_options
+        self.availability_controller.attach(sidebar.availability_panel)
 
     def _create_router_header(self) -> RouterHeader:
         header = RouterHeader()
@@ -507,12 +514,12 @@ class MainWindow(QMainWindow):
         self.router_list.router_order_changed.connect(self.save_router_order)
         self.search_input.textChanged.connect(self.filter_routers)
 
-    def toggle_workspace_theme(self):
+    def toggle_workspace_theme(self) -> None:
         mode = "night" if web_mode() else "web"
-        self.settings.setValue("workspace/appearance", mode)
-        self.settings.sync()
         apply_application_theme(QApplication.instance(), mode)
         self.workspace.update_mode(mode)
+        # QSettings flushes on its own; do not wait for a file lock on click.
+        self.settings.setValue("workspace/appearance", mode)
 
     def create_router_disconnected_page(
         self,
@@ -726,6 +733,8 @@ class MainWindow(QMainWindow):
     @Slot(int, int, bool, str)
     def router_observation(self, rid, generation, online, address):
         if self.router_status_worker.is_current(rid, generation):
+            if rid not in self.stale_router_reachability:
+                self.availability_controller.observe(rid, online, address)
             self.router_connection_controller.reachability_changed(rid, online, address)
 
     @Slot(int, int, bool)
@@ -737,6 +746,7 @@ class MainWindow(QMainWindow):
             return
         if stale:
             self.stale_router_reachability.add(rid)
+            self.availability_controller.mark_stale(rid)
         else:
             self.stale_router_reachability.discard(rid)
         self.update_router_item_status(rid, self.router_reachability.get(rid))
@@ -788,6 +798,7 @@ class MainWindow(QMainWindow):
         enabled: bool,
     ) -> None:
         self.stale_router_reachability.clear()
+        self.availability_controller.set_enabled(enabled)
         self.router_connection_controller.toggle_reachability_checks(enabled)
 
     def change_refresh_interval(
@@ -1434,6 +1445,9 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 continue
 
+        availability = getattr(self, "availability_controller", None)
+        if availability is not None:
+            availability.stop()
         self._shutdown_poll_timer.start()
         QTimer.singleShot(
             0,

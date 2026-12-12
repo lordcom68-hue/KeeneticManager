@@ -92,7 +92,7 @@ class RouterOrderingDatabaseTests(unittest.TestCase):
         )
         self.assertEqual(
             database.get_schema_snapshot()["user_version"],
-            280,
+            281,
         )
 
     def test_drag_order_is_persisted_after_reopen(self) -> None:

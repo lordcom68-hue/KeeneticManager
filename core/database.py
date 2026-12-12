@@ -10,6 +10,7 @@ from core.credential_store import (
     CredentialStoreError,
     RouterCredentialStore,
 )
+from core.services.router_availability_store import RouterAvailabilityStore, create_availability_schema
 from core.services.runtime_paths import (
     DATABASE_DIR,
     migrate_legacy_database,
@@ -22,7 +23,7 @@ class Database:
         "local",
         "keendns",
     }
-    SCHEMA_VERSION = 280
+    SCHEMA_VERSION = 281
 
     def __init__(
         self,
@@ -47,6 +48,7 @@ class Database:
 
         self.create_tables()
         self.migrate_database()
+        self.availability_history = RouterAvailabilityStore(self.connection)
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path)
@@ -221,10 +223,9 @@ class Database:
         else:
             self.normalize_router_order()
 
-        if (
-            schema_rebuilt
-            or initial_user_version < self.SCHEMA_VERSION
-        ):
+        # The 281 migration adds a table and trigger only: unlike the legacy
+        # credential migration, it does not warrant rewriting the database.
+        if schema_rebuilt or initial_user_version < 280:
             self.vacuum_database()
 
         with self.connection() as connection:
@@ -266,6 +267,7 @@ class Database:
                 """
             )
 
+            create_availability_schema(connection)
             connection.execute(
                 f"PRAGMA user_version = {self.SCHEMA_VERSION}"
             )

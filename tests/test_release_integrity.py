@@ -12,7 +12,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
             APP_VERSION,
         )
 
-        self.assertEqual(APP_VERSION, "1.0.14-rc1")
+        self.assertEqual(APP_VERSION, "1.1.0-rc1")
         self.assertEqual(APP_RELEASE_STATUS, "rc")
         self.assertEqual(APP_RELEASE_TRACK, "beta")
         root = Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
         installer = (
             root / "packaging" / "KeeneticManager.iss"
         ).read_text(encoding="utf-8")
-        self.assertIn("filevers=(1, 0, 14, 0)", version_info)
+        self.assertIn("filevers=(1, 1, 0, 0)", version_info)
         self.assertIn(f"FileVersion', '{APP_VERSION}'", version_info)
         self.assertIn(f"ProductVersion', '{APP_VERSION}'", version_info)
         self.assertIn(f'#define MyAppVersion "{APP_VERSION}"', installer)
@@ -92,7 +92,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
     def test_router_ordering_contract_is_present(self) -> None:
         from core.database import Database
 
-        self.assertEqual(Database.SCHEMA_VERSION, 280)
+        self.assertEqual(Database.SCHEMA_VERSION, 281)
         self.assertTrue(callable(getattr(Database, "set_router_order", None)))
 
         source_path = (

@@ -408,15 +408,8 @@ class ClientCard(QFrame):
             presence_text,
         )
 
-        details = self._build_all_details(
-            client=client,
-            wired=wired,
-            mac=mac,
-        )
-
-        self.property_grid.set_items(
-            details
-        )
+        if self.expanded:
+            self._refresh_details()
 
         self._update_port_button(
             client,
@@ -448,6 +441,17 @@ class ClientCard(QFrame):
 
         if label.text() != text:
             label.setText(text)
+
+    def _refresh_details(self) -> None:
+        # Closed cards can account for thousands of label widgets. Only render
+        # details when expanded, using the latest monitoring snapshot.
+        self.property_grid.set_items(
+            self._build_all_details(
+                client=self.client,
+                wired=self.client.get("connection_kind") == "wired",
+                mac=str(self.client.get("mac") or "—"),
+            )
+        )
 
     def _build_all_details(
         self,
@@ -991,19 +995,18 @@ class ClientCard(QFrame):
         self.expanded = checked
         self._expanded_states[self.client_key] = checked
 
-        has_details = (
-            self.property_grid.has_items()
-        )
+        if checked:
+            self._refresh_details()
 
         set_expanded_without_flicker(
             owner=self,
             content=self.extra_widget,
-            expanded=(
-                checked
-                and has_details
-            ),
+            expanded=checked and self.property_grid.has_items(),
             after_change=self._update_arrow,
         )
+
+        if not checked:
+            self.property_grid.set_items(())
 
         QTimer.singleShot(
             0,

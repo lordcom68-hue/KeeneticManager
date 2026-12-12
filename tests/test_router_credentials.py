@@ -160,7 +160,7 @@ class RouterCredentialDatabaseTests(unittest.TestCase):
 
         self.assertIn("credential_ref", self.schema_columns())
         self.assertNotIn("password", self.schema_columns())
-        self.assertEqual(snapshot["user_version"], 280)
+        self.assertEqual(snapshot["user_version"], 281)
 
     def test_add_router_stores_secret_only_in_credential_store(self) -> None:
         database = self.create_database()

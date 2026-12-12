@@ -1,9 +1,9 @@
 # Reproducible dependency set validated for Keenetic Manager on Windows
 # with CPython 3.14. Update intentionally after a full quality and release run.
-PySide6==6.11.1
-PySide6_Addons==6.11.1
-PySide6_Essentials==6.11.1
-shiboken6==6.11.1
+PySide6==6.12.1
+PySide6_Addons==6.12.1
+PySide6_Essentials==6.12.1
+shiboken6==6.12.1
 
 requests==2.34.2
 certifi==2026.7.22

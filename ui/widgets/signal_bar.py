@@ -3,8 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import QRectF, QSize
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import QWidget
+
+from ui.web_style import surface_color
 
 
 class SegmentedSignalBar(QWidget):
@@ -46,9 +48,9 @@ class SegmentedSignalBar(QWidget):
             - gap * (segment_count - 1)
         ) / segment_count
 
-        active = QColor("#7dd3fc")
-        inactive = QColor("#2f3947")
-        border = QColor("#4b5563")
+        active = surface_color("#7dd3fc", light="#006b9d")
+        inactive = surface_color("#2f3947", light="#e5edf2")
+        border = surface_color("#4b5563", light="#778a96")
         filled = self._filled_segments()
 
         for index in range(segment_count):

@@ -18,6 +18,7 @@ from ui.widgets.refresh_button import AddToolButton, RefreshToolButton
 from ui.widgets.router_action_panel import (
     RouterMonitorActionPanel,
 )
+from ui.widgets.router_availability_panel import RouterAvailabilityPanel
 from ui.widgets.router_list import (
     RouterListWidget,
 )
@@ -169,5 +170,7 @@ class RouterRosterSidebar(QWidget):
         left_layout.addWidget(self.poll_options)
         left_layout.addWidget(self.monitor_controls)
         left_layout.addWidget(self.router_list, 1)
+        self.availability_panel = RouterAvailabilityPanel(self)
+        left_layout.addWidget(self.availability_panel)
         left_layout.addWidget(self.router_action_panel)
         left_layout.addWidget(management_actions)
