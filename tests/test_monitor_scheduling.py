@@ -544,8 +544,8 @@ class ReachabilitySchedulingTests(unittest.TestCase):
         finally:
             self.stop_worker(worker)
 
-    def test_probe_exception_is_reported_without_worker_exit(self) -> None:
-        received = threading.Event()
+    def test_probe_exception_is_logged_without_inventing_offline_observation(self) -> None:
+        logged = threading.Event()
         statuses: list[bool] = []
         worker = ExplodingStatusWorker(
             interval_seconds=1.0,
@@ -553,26 +553,54 @@ class ReachabilitySchedulingTests(unittest.TestCase):
             paused=True,
         )
         worker.observation.connect(
-            lambda _router_id, _generation, online, _address: (
-                statuses.append(bool(online)),
-                received.set(),
-            ),
+            lambda _router_id, _generation, online, _address: statuses.append(bool(online)),
             Qt.ConnectionType.DirectConnection,
         )
         worker.set_routers([{"id": 7}])
 
         with patch(
-            "core.router_status_worker.report_background_exception"
+            "core.router_status_worker.report_background_exception",
+            side_effect=lambda *_args, **_kwargs: logged.set(),
         ) as report_exception:
             worker.start()
             try:
                 worker.request_refresh()
-                self.assertTrue(received.wait(1.0))
+                self.assertTrue(logged.wait(1.0))
                 self.assertTrue(worker.isRunning())
-                self.assertEqual(statuses, [False])
+                self.stop_worker(worker)
+                self.assertEqual(statuses, [])
                 report_exception.assert_called_once()
             finally:
                 self.stop_worker(worker)
+
+    def test_probe_exception_makes_previous_confirmation_stale(self) -> None:
+        received = threading.Event()
+        stale = threading.Event()
+        statuses = []
+        worker = CountingStatusWorker(paused=True)
+        worker.set_routers([{"id": 7}])
+        worker.observation.connect(
+            lambda _rid, _gen, online, _url: (statuses.append(online), received.set()),
+            Qt.ConnectionType.DirectConnection,
+        )
+        worker.freshness_changed.connect(
+            lambda _rid, _gen, aged: stale.set() if aged else None,
+            Qt.ConnectionType.DirectConnection,
+        )
+        worker.start()
+        try:
+            worker.request_refresh()
+            self.assertTrue(received.wait(1.0))
+            with (
+                patch.object(worker, "_new_probe", side_effect=RuntimeError("simulated")),
+                patch("core.router_status_worker.report_background_exception") as report,
+            ):
+                worker.request_refresh()
+                self.assertTrue(stale.wait(1.0))
+                self.assertEqual(statuses, [True])
+                report.assert_called_once()
+        finally:
+            self.stop_worker(worker)
 
 
 if __name__ == "__main__":

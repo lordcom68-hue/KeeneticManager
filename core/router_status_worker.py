@@ -235,7 +235,20 @@ class _StatusSchedule(QObject):
             report_background_exception(
                 "router_status_worker.probe", error, details={"router_id": key[0]}
             )
-            self._finish(key, False, "")
+            # An internal error is not an observation about the router.
+            # Preserve unknown before the first sample; invalidate a previous
+            # sample instead of manufacturing an offline result for history.
+            if key in self._active:
+                self._cancel_probe(key)
+            if self._valid_until.pop(key, None) is not None:
+                self._set_stale(key, True)
+            self._schedule_next(key)
+
+    def _schedule_next(self, key: tuple[int, int]) -> float:
+        now = time.monotonic()
+        self._due[key] = now + self._worker.interval_seconds
+        self.reschedule()
+        return now
 
     def _set_stale(self, key: tuple[int, int], stale: bool) -> None:
         if stale != (key in self._stale):
@@ -249,8 +262,7 @@ class _StatusSchedule(QObject):
     def _finish(self, key: tuple[int, int], online: bool, address: str) -> None:
         if key in self._active:
             self._cancel_probe(key)
-        now = time.monotonic()
-        self._due[key] = now + self._worker.interval_seconds
+        now = self._schedule_next(key)
         result = self._worker._result(key, online, address)
         if result is not None:
             if result.transient_failure_suppressed:
@@ -261,4 +273,3 @@ class _StatusSchedule(QObject):
                 self._valid_until[key] = now + self._worker.freshness_seconds
             self._set_stale(key, result.transient_failure_suppressed)
             self._worker.observation.emit(*key, result.online, result.address)
-        self.reschedule()

@@ -387,6 +387,7 @@ class RouterActionDispatcher:
             client.rescue_mode_service.apply(
                 str(mode),
                 dict(context),
+                router_profile=self.router_snapshot(),
             )
         )
         self._record_operation(
@@ -421,6 +422,7 @@ class RouterActionDispatcher:
                 client,
                 str(details.get("handoff_connection_mode") or ""),
             )
+            self.request_refresh()
         return not handoff_pending
 
     def _handle_delete_wifi_network(

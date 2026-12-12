@@ -148,17 +148,22 @@ class RouterAvailabilityController:
             self._panel.render(
                 view, self._last_route.get(rid), has_target=bool(self._addresses.get(rid))
             )
-        if view is not None and view.state == "offline" and not self._closing:
+        # The panel's own lease must expire even if the probe thread is
+        # suspended or exits without delivering a final freshness signal.
+        if view is not None and view.state in ("online", "offline") and not self._closing:
             if not self._display_timer.isActive():
                 self._display_timer.start()
         else:
             self._display_timer.stop()
 
-    def flush_pending(self) -> None:
+    def flush_pending(self, *, drain: bool = False) -> None:
         self._write_timer.stop()
         if not self._pending:
             return
-        batch = list(islice(self._pending, _FLUSH_BATCH))
+        # A normal timer tick stays small; after closing there is no next
+        # timer to save the remainder. The hard queue cap bounds this final
+        # SQLite transaction, and the same short busy timeout still applies.
+        batch = list(self._pending) if drain else list(islice(self._pending, _FLUSH_BATCH))
         try:
             changed_ids = self._store.append(batch)
         except sqlite3.Error:
@@ -173,7 +178,7 @@ class RouterAvailabilityController:
         self._write_error = False
         for _ in batch:
             self._pending.popleft()
-        if self._dialog_rid in changed_ids:
+        if not self._closing and self._dialog_rid in changed_ids:
             self._refresh_dialog()
         if self._pending and not self._closing:
             self._write_timer.start(100)
@@ -209,6 +214,6 @@ class RouterAvailabilityController:
     def stop(self) -> None:
         self._closing = True
         self._display_timer.stop()
-        self.flush_pending()
+        self.flush_pending(drain=True)
         if self._dialog is not None:
             self._dialog.reject()

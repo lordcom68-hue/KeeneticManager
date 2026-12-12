@@ -39,6 +39,19 @@ QT_PLUGINS = {
     "networkinformation": ("qnetworklistmanager.dll",),
 }
 PE_SUFFIXES = {".dll", ".pyd", ".exe"}
+# Windows components used by the supported x64 package. A new dependency
+# must either ship with the app or be verified as a Windows component.
+WINDOWS_SYSTEM_DLLS = frozenset("""
+    advapi32.dll authz.dll bcrypt.dll bcryptprimitives.dll comdlg32.dll
+    crypt32.dll d3d11.dll d3d12.dll d3d9.dll d3dcompiler_47.dll dnsapi.dll
+    dwmapi.dll dwrite.dll dxgi.dll gdi32.dll icuuc.dll imagehlp.dll imm32.dll
+    iphlpapi.dll kernel32.dll mpr.dll mscms.dll msvcrt.dll ncrypt.dll
+    netapi32.dll ntdll.dll ole32.dll oleaut32.dll propsys.dll rpcrt4.dll
+    secur32.dll setupapi.dll shell32.dll shlwapi.dll uiautomationcore.dll
+    user32.dll userenv.dll uxtheme.dll version.dll winhttp.dll winmm.dll
+    ws2_32.dll wtsapi32.dll
+""".split())
+WINDOWS_API_SET = re.compile(r"(?:api|ext)-ms-win-[a-z0-9-]+\.dll")
 OMIT_SUFFIXES = {".pyc", ".pyo", ".pth", ".db", ".sqlite", ".sqlite3"}
 OMIT_NAMES = {"__pycache__", ".env", "settings.ini"}
 OMIT_METADATA = {"RECORD", "REQUESTED", "INSTALLER", "direct_url.json"}
@@ -176,16 +189,13 @@ def pe_imports(file: Path) -> set[str]:
 
 def complete_imports(payload: Path, qt_source: Path, qt_target: Path) -> None:
     available = {f.name.casefold(): f for f in sorted(qt_source.glob("*.dll"))}
-    scanned = set()
-    count = 0
+    scanned: dict[Path, set[str]] = {}
     while True:
         added = False
         for file in sorted(payload.rglob("*")):
-            if file.suffix.lower() not in PE_SUFFIXES or file in scanned:
+            if not file.is_file() or file.suffix.lower() not in PE_SUFFIXES or file in scanned:
                 continue
-            scanned.add(file)
-            names = pe_imports(file)
-            count += 1
+            names = scanned[file] = pe_imports(file)
             for name in sorted(names):
                 src = available.get(name)
                 if src and not (qt_target / src.name).exists():
@@ -193,7 +203,16 @@ def complete_imports(payload: Path, qt_source: Path, qt_target: Path) -> None:
                     added = True
         if not added:
             break
-    print(f"Windows x64 executable/DLL imports checked: {count}", flush=True)
+    bundled = {file.name.casefold() for file in scanned}
+    missing = sorted({
+        f"{name} (required by {file.relative_to(payload).as_posix()})"
+        for file, names in scanned.items()
+        for name in names - bundled - WINDOWS_SYSTEM_DLLS
+        if not WINDOWS_API_SET.fullmatch(name)
+    })
+    if missing:
+        raise ValueError("Unbundled Windows import: " + "; ".join(missing))
+    print(f"Windows x64 executable/DLL imports checked: {len(scanned)}", flush=True)
 
 
 def template(name: str, values: dict[str, str]) -> str:

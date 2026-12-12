@@ -435,6 +435,24 @@ class SmbDialogTests(unittest.TestCase):
         self.idle()
         self.assertEqual(target.read_bytes(), self.fake.files[REMOTE])
 
+    def test_actual_download_rejects_size_changes_without_replacing_local_file(self) -> None:
+        self.connect_share()
+        target = self.folder / "same.txt"
+        target.write_bytes(b"local original")
+        self.patch_gui("QFileDialog.getExistingDirectory", return_value=str(self.folder))
+        self.dialog.table.selectRow(1)
+        # Keep the directory listing unchanged while the fake file changes.
+        for contents in (b"short", b"remote original plus more"):
+            with self.subTest(contents=contents):
+                self.errors.reset_mock()
+                self.fake.files[REMOTE] = contents
+                self.dialog.download_button.click()
+                self.idle()
+                self.assertTrue(self.errors.called)
+                self.assertIn("отличается от ожидаемого", self.errors.call_args.args[2])
+                self.assertEqual(target.read_bytes(), b"local original")
+                self.assertEqual(list(self.folder.glob(".keeneticmanager-*")), [])
+
     def test_actual_download_progress_is_responsive_and_cancel_keeps_original(self) -> None:
         self.connect_share()
         target = self.folder / "same.txt"

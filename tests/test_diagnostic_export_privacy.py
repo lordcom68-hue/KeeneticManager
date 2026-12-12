@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -206,6 +207,35 @@ class DiagnosticExportPrivacyTests(unittest.TestCase):
             self.assertNotIn("trailing-bogus", text)
             self.assertNotIn("link-target-not-evidence", text)
             self.assertNotIn("binary", text)
+
+    def test_compact_and_acronym_private_fields_cannot_leak_into_zip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            collector = DiagnosticCollector()
+            collector.record_snapshot("show/system", {
+                "wireguard": {
+                    "PRIVATEKEY": "fixture-flat-private-237",
+                    "presharedkey": "fixture-flat-preshared-238",
+                    "wireguardprivatekey": "fixture-namespaced-private-239",
+                },
+                "accesstoken": "fixture-flat-token-240",
+                "cloudid": "fixture-flat-cloud-241",
+                "CID": "fixture-regular-cloud-242",
+            })
+            output = collector.create_archive(directory)
+            text = archive_text(output)
+            for number in range(237, 243):
+                self.assertNotIn(f"-{number}", text)
+
+    def test_two_automatic_exports_in_same_second_keep_both(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("core.rci.diagnostics.datetime") as clock:
+                clock.now.return_value = datetime(2026, 12, 12, 12, 24, tzinfo=timezone.utc)
+                first = DiagnosticCollector().create_archive(directory, metadata={"sequence": 1})
+                second = DiagnosticCollector().create_archive(directory, metadata={"sequence": 2})
+            self.assertNotEqual(first, second)
+            for expected, path in enumerate((first, second), 1):
+                with ZipFile(path) as archive:
+                    self.assertEqual(json.loads(archive.read("manifest.json"))["metadata"]["sequence"], expected)
 
     def test_failed_export_does_not_expose_partial_archive_or_replace_existing_one(self):
         with tempfile.TemporaryDirectory() as folder:

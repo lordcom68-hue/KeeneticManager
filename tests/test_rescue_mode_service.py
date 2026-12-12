@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from core.connection_worker import RouterMonitor
+from core.keenetic_client import ConnectionResult
 from core.rci import DiagnosticCollector
 from core.services.rescue_mode_service import (
     MIXED_MODE,
@@ -484,6 +487,72 @@ class RescueModeOperationTests(unittest.TestCase):
         self.assertTrue(refresh_required)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][0:3], (44, RESCUER_MODE, True))
+
+    def test_monitor_reconnects_immediately_using_an_allowed_saved_route(self) -> None:
+        cases = (
+            ("keendns only, no LAN", "keendns", "", "keendns"),
+            ("keendns only, LAN saved", "keendns", "192.0.2.1", "keendns"),
+            ("auto, no LAN", "auto", "", "auto"),
+            ("auto, malformed LAN", "auto", "not-an-ip", "auto"),
+            ("auto, LAN available", "auto", "192.0.2.1", "local"),
+        )
+        for label, policy, local_ip, recovery in cases:
+            with self.subTest(label=label):
+                self._check_monitor_rescue_handoff(policy, local_ip, recovery)
+
+    def _check_monitor_rescue_handoff(self, policy: str, local_ip: str, recovery: str) -> None:
+        client = FakeClient(connection_type="KeenDNS")
+        client.connected = False
+        client.base_url = ""
+        client.transport = SimpleNamespace(session=None, record_monitor_state=Mock())
+        client.abort_pending_io = Mock()
+
+        def close() -> None:
+            client.connected = False
+            client.transport.session = None
+
+        def connect_to_router(**_kwargs: object) -> ConnectionResult:
+            client.connected = True
+            client.transport.session = object()
+            return ConnectionResult(success=True, message="Fresh snapshot")
+
+        client.close = close
+        client.connect_to_router = Mock(side_effect=connect_to_router)
+        router = {
+            "id": 44,
+            "status": True,
+            "local_ip": local_ip,
+            "keendns": "router.example.test",
+            "connection_mode": policy,
+        }
+        monitor = RouterMonitor(router)
+        results = []
+        events = []
+        monitor.rescue_mode_action_completed.connect(lambda *args: events.append(args))
+
+        def on_update(_router_id: int, result: ConnectionResult) -> None:
+            results.append(result)
+            if len(results) == 1:
+                context = RescueModeService.inspect([wisp(True)], [wifi(False)])
+                monitor.request_rescue_mode(RESCUER_MODE, context.payload())
+            else:
+                monitor.stop()
+
+        monitor.updated.connect(on_update)
+        with patch("core.connection_worker.KeeneticClient", return_value=client):
+            monitor.run()
+
+        modes = [
+            call.kwargs["connection_mode"]
+            for call in client.connect_to_router.call_args_list
+        ]
+        self.assertEqual(modes, [policy, recovery])
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0][4]["handoff_pending"])
+        self.assertIn("Подтверждаю режим", events[0][3])
+        self.assertTrue(results[-1].success)
+        self.assertFalse(monitor.expected_handoff_mode())
+        self.assertEqual([item[0] for item in client.log], ["wifi", "wisp"])
 
     def test_monitor_cancels_mode_requested_without_a_confirmed_session(self) -> None:
         client = FakeClient()

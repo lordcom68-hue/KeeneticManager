@@ -136,24 +136,62 @@ foreach ($name in $envNames) {
 }
 $env:KEENETIC_MANAGER_RELEASE_SMOKE_TEST_MS = '700'
 
-function Assert-CleanAppDb([string]$AppDir, [string]$ProfileDir) {
+function Get-PayloadHashes([string]$AppDir, [string[]]$Exclude) {
+    $hashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in Get-ChildItem -LiteralPath $AppDir -File -Recurse -Force) {
+        $relative = [System.IO.Path]::GetRelativePath($AppDir, $file.FullName).Replace('\', '/')
+        if ($relative -in $Exclude) { continue }
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected link in package payload: $relative"
+        }
+        $hashes.Add($relative, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)
+    }
+    return ,$hashes
+}
+
+function Assert-InstalledPayload([string]$AppDir, [string[]]$ExtraFiles = @()) {
+    $actual = Get-PayloadHashes $AppDir (@('Uninstall.exe', '.keenetic-manager-preview-install') + $ExtraFiles)
+    foreach ($relative in $portableHashes.Keys) {
+        if (-not $actual.ContainsKey($relative) -or $actual[$relative] -ne $portableHashes[$relative]) {
+            throw "Installed payload missing or different from portable: $relative"
+        }
+    }
+    foreach ($relative in $actual.Keys) {
+        if (-not $portableHashes.ContainsKey($relative)) {
+            throw "Unexpected installed payload: $relative"
+        }
+    }
+}
+
+function Assert-AppDb([string]$AppDir, [string]$ProfileDir, [string]$Mode = 'empty') {
     $database = Join-Path $ProfileDir 'database/routers.db'
     if (-not (Test-Path -LiteralPath $database -PathType Leaf)) {
-        throw 'The launcher did not initialize a database in the expected separate profile.'
+        throw 'Expected SQLite database is missing from the separate profile.'
     }
     $dbProbe = @'
 import sqlite3, sys
 from pathlib import Path
-db = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
-con = sqlite3.connect(db, uri=True)
+
+mode = sys.argv[2]
+uri = Path(sys.argv[1]).resolve().as_uri() + ("?mode=rw" if mode == "seed" else "?mode=ro")
+con = sqlite3.connect(uri, uri=True)
 try:
-    assert con.execute("SELECT COUNT(*) FROM routers").fetchone() == (0,)
+    fixture = ("genuine-profile-db-survived",)
+    if con.execute("SELECT COUNT(*) FROM routers").fetchone() != (0,):
+        raise SystemExit("Expected an empty disposable test profile")
+    if mode == "seed":
+        con.execute("CREATE TABLE release_smoke_fixture (value TEXT NOT NULL)")
+        con.execute("INSERT INTO release_smoke_fixture VALUES (?)", fixture)
+        con.commit()
+    elif mode == "retained":
+        if con.execute("SELECT value FROM release_smoke_fixture").fetchall() != [fixture]:
+            raise SystemExit("The profile database lost its test data")
 finally:
     con.close()
 '@
-    $probePath = Join-Path $testRoot 'check-empty.py'
+    $probePath = Join-Path $testRoot 'check-profile-db.py'
     Set-Content -LiteralPath $probePath -Value $dbProbe -Encoding utf8
-    Assert-ExitZero (Join-Path $AppDir 'runtime/python.exe') ('"{0}" "{1}"' -f $probePath, $database)
+    Assert-ExitZero (Join-Path $AppDir 'runtime/python.exe') ('"{0}" "{1}" {2}' -f $probePath, $database, $Mode)
 }
 
 function Uninstall-Checked([string]$AppDir) {
@@ -171,6 +209,11 @@ function Uninstall-Checked([string]$AppDir) {
         (Test-Path -LiteralPath $shortcut)) {
         throw 'Uninstall did not remove the app or its shortcut.'
     }
+    foreach ($relative in $portableHashes.Keys) {
+        if (Test-Path -LiteralPath (Join-Path $AppDir $relative)) {
+            throw "Uninstall left a distributed file in place: $relative"
+        }
+    }
 }
 
 try {
@@ -187,13 +230,14 @@ try {
         }
     } finally { $archive.Dispose() }
     Expand-Archive -LiteralPath $portableZip -DestinationPath $extractRoot
+    $portableHashes = Get-PayloadHashes $portableApp @('portable.flag', 'portable_profile.json')
     $launcher = Join-Path $portableApp 'KeeneticManager.exe'
     if ((Get-Item -LiteralPath $launcher).VersionInfo.ProductVersion -ne $version -or
         (Get-Item -LiteralPath $setup).VersionInfo.ProductVersion -ne $version) {
         throw 'Executable product version does not match the matching source checkout.'
     }
     Assert-ExitZero $launcher
-    Assert-CleanAppDb $portableApp (Join-Path $portableApp 'data')
+    Assert-AppDb $portableApp (Join-Path $portableApp 'data')
     if (Test-Path -LiteralPath $profile) { throw 'Portable leaked into the installed Preview profile.' }
 
     if ((Invoke-Executable $setup "/S /D=$refused") -eq 0 -or
@@ -219,11 +263,9 @@ try {
         (Test-Path -LiteralPath $defaultInstall)) {
         throw 'Setup did not honor its custom path, registration or installed profile.'
     }
-    if ((Get-FileHash -LiteralPath $installedLauncher).Hash -ne (Get-FileHash -LiteralPath $launcher).Hash) {
-        throw 'Setup and portable did not contain the same Windows launcher.'
-    }
+    Assert-InstalledPayload $installed
     Assert-ExitZero $installedLauncher
-    Assert-CleanAppDb $installed $profile
+    Assert-AppDb $installed $profile 'seed'
     $keepData = Join-Path $profile 'profile-fixture.txt'
     $keepFile = Join-Path $installed 'unrelated-fixture.txt'
     Set-Content -LiteralPath $keepData -Value 'Keep profile file'
@@ -249,9 +291,12 @@ try {
         (Get-FileHash -LiteralPath $keepFile).Hash -ne $expectedFileHash) {
         throw 'Updating did not preserve the registered path or existing data.'
     }
+    Assert-InstalledPayload $installed @('unrelated-fixture.txt')
     Assert-ExitZero $installedLauncher
+    Assert-AppDb $installed $profile 'retained'
 
     Uninstall-Checked $installed
+    Assert-AppDb $portableApp $profile 'retained'
     if ((Get-FileHash -LiteralPath $keepData).Hash -ne $expectedProfileHash -or
         (Get-FileHash -LiteralPath $keepFile).Hash -ne $expectedFileHash) {
         throw 'Uninstall removed or changed unrelated files.'
@@ -279,8 +324,11 @@ try {
             (Get-FileHash -LiteralPath $keepData).Hash -ne $expectedProfileHash) {
             throw 'Upgrade from the published RC1 failed or changed the Preview profile.'
         }
+        Assert-InstalledPayload $defaultInstall
         Assert-ExitZero $oldLauncher
+        Assert-AppDb $defaultInstall $profile 'retained'
         Uninstall-Checked $defaultInstall
+        Assert-AppDb $portableApp $profile 'retained'
         if ((Get-FileHash -LiteralPath $keepData).Hash -ne $expectedProfileHash) {
             throw 'Uninstall after the RC1 migration changed the Preview profile.'
         }
@@ -288,7 +336,7 @@ try {
     }
     Assert-ArtifactHashes
     Write-Host "Exact published-package smoke passed: $portableName and $setupName."
-    Write-Host 'Checked native x64 launch, custom install, locked-update rejection, reinstall and uninstall without deleting profile data.'
+    Write-Host 'Checked native x64 launch, custom install, all installed file hashes, locked-update rejection, reinstall and SQLite profile preservation.'
 } finally {
     foreach ($name in $envNames) {
         [Environment]::SetEnvironmentVariable($name, $previousEnv[$name], 'Process')

@@ -417,6 +417,44 @@ class RouterCredentialDatabaseTests(unittest.TestCase):
         self.assertEqual(value, "")
         self.assertNotIn(b"backup-secret", backup_path.read_bytes())
 
+    def test_pre_import_backup_does_not_keep_plaintext_password(self) -> None:
+        backup = self.root / "routers.pre_legacy_migration.db"
+        with closing_sqlite_connection(backup) as connection:
+            connection.execute("CREATE TABLE routers (id INTEGER PRIMARY KEY, name TEXT, password TEXT)")
+            connection.execute("INSERT INTO routers VALUES(1, 'Backup', 'synthetic-pre-import-secret')")
+
+        self.create_database()
+
+        with closing_sqlite_connection(backup) as connection:
+            self.assertEqual(connection.execute("SELECT name, password FROM routers").fetchall(), [("Backup", "")])
+        self.assertNotIn(b"synthetic-pre-import-secret", backup.read_bytes())
+
+    def test_legacy_migration_commit_failure_restores_keyring_and_rows(self) -> None:
+        self.create_legacy_database("synthetic-legacy")
+        with closing_sqlite_connection(self.database_path) as connection:
+            connection.execute("ALTER TABLE routers ADD COLUMN credential_ref TEXT")
+            connection.execute("UPDATE routers SET credential_ref = 'router-migration-fixture'")
+            connection.execute(
+                "INSERT INTO routers (name, username, password) VALUES ('Another', 'test', 'synthetic-new')"
+            )
+        reference = "router-migration-fixture"
+        self.store.set_password(reference, "old-keyring-value")
+        original = dict(self.store.memory_backend.values)
+        database = Database.__new__(Database)
+        database.database_path = self.database_path
+        database.credential_store = self.store
+
+        with self.fail_database_commit(database), self.assertRaisesRegex(
+            sqlite3.OperationalError, "commit failed"
+        ):
+            database.migrate_database()
+
+        self.assertEqual(self.store.memory_backend.values, original)
+        self.assertNotIn("sort_order", self.schema_columns())
+        with closing_sqlite_connection(self.database_path) as connection:
+            rows = connection.execute("SELECT password, credential_ref FROM routers ORDER BY id").fetchall()
+        self.assertEqual(rows, [("synthetic-legacy", reference), ("synthetic-new", None)])
+
     def test_partial_legacy_migration_rolls_back_created_credentials(self) -> None:
         self.create_legacy_database("first-secret")
         with closing_sqlite_connection(self.database_path) as connection:

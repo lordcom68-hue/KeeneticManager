@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedLayout,
     QTabWidget,
@@ -405,6 +406,10 @@ class MainWindow(QMainWindow):
 
     def _create_workspace_tabs(self, dashboard_scroll: QWidget) -> None:
         self.tabs = QTabWidget()
+        # Let the workspace pages shrink below their shared size hint so they
+        # cannot overlap the header on shorter windows. Their scrollers handle
+        # content that does not fit in the remaining height.
+        self.tabs.setSizePolicy(self.tabs.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Ignored)
 
         self.internet_tab = InternetTab()
         self.internet_tab.priorities_changed.connect(self.internet_priorities_changed)

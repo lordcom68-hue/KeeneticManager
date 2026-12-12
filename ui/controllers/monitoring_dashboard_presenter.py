@@ -580,12 +580,14 @@ class MonitoringDashboardPresenter:
         window.rescue_mode_switch.setVisible(rescue_visible)
         if not rescue_visible:
             window.rescue_mode_switch.clear()
-        pending_rescue_mode = window.pending_rescue_modes.get(
-            int(window.get_selected_router_id() or 0)
-        )
+        selected_router_id = int(window.get_selected_router_id() or 0)
+        pending_rescue_mode = window.pending_rescue_modes.get(selected_router_id)
         if rescue_visible:
             if pending_rescue_mode:
-                window.rescue_mode_switch.set_busy(pending_rescue_mode)
+                window.rescue_mode_switch.set_busy(
+                    pending_rescue_mode,
+                    confirming=selected_router_id in window.pending_rescue_handoffs,
+                )
             else:
                 window.rescue_mode_switch.set_context(rescue_context)
 

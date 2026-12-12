@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,8 @@ from core.services.runtime_paths import (
     PROJECT_ROOT,
     legacy_router_history_path,
     legacy_router_snapshot_cache_path,
-    router_history_path,
     router_compatibility_cache_path,
+    router_history_path,
     router_operation_history_path,
     router_self_check_history_path,
     router_self_check_path,
@@ -203,7 +204,7 @@ class DiagnosticsService:
                     value = json.loads(text)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(value, dict):
+                if isinstance(value, dict) and self._attempt_key(value) is not None:
                     result.append(value)
 
         result.sort(
@@ -331,15 +332,13 @@ class DiagnosticsService:
         )
 
     @staticmethod
-    def _attempt_key(item: dict[str, Any]) -> tuple[Any, ...]:
-        return (
-            item.get("timestamp"),
-            item.get("phase"),
-            item.get("endpoint"),
-            item.get("url"),
-            item.get("attempt"),
-            item.get("success"),
-        )
+    def _attempt_key(item: dict[str, Any]) -> tuple[Any, ...] | None:
+        values = tuple(item.get(key) for key in (
+            "timestamp", "phase", "endpoint", "url", "attempt", "success",
+        ))
+        if any(value is not None and not isinstance(value, (str, int, bool)) for value in values):
+            return None
+        return values
 
     @staticmethod
     def _is_blank(value: Any) -> bool:
@@ -442,7 +441,10 @@ class DiagnosticsService:
         application_settings: dict[str, Any] | None = None,
         connection_state: dict[str, Any] | None = None,
     ) -> Path:
-        diagnostics = collector or DiagnosticCollector()
+        # Combining persisted attempts and fallback snapshots must not turn
+        # yesterday's cache into today's live transport evidence.
+        diagnostics = copy(collector) if collector is not None else DiagnosticCollector()
+        diagnostics.snapshots = dict(diagnostics.snapshots)
         if compatibility_profile is None:
             compatibility_profile = self.load_compatibility_profile(
                 router_id
@@ -457,7 +459,7 @@ class DiagnosticsService:
         combined_attempts = [
             dict(item)
             for item in diagnostics.connection_attempts
-            if isinstance(item, dict)
+            if isinstance(item, dict) and self._attempt_key(item) is not None
         ]
         existing_keys = {
             self._attempt_key(item)

@@ -410,6 +410,37 @@ class AvailabilityQtTests(unittest.TestCase):
             self.assertEqual(write.call_args.args[0], batch)
         self.assertEqual(len(self.history()), 1)
 
+    def test_online_panel_expires_without_a_worker_signal(self):
+        self.observe(True, LOCAL_URL)
+        self.assertIn("доступен", self.panel.status_label.text())
+        self.assertTrue(self.controller._display_timer.isActive())
+        # No new observation or worker stale signal is sent. The selected
+        # view must still render its own expired lease.
+        self.seconds += self.worker.freshness_seconds + 0.1
+        for _ in range(60):
+            if "устарели" in self.panel.status_label.text():
+                break
+            QTest.qWait(25)
+        self.assertIn("устарели", self.panel.status_label.text())
+        self.assertFalse(self.controller._display_timer.isActive())
+
+    def test_window_close_does_not_drop_transitions_beyond_the_normal_batch(self):
+        for index in range(150):
+            if index % 2 == 0:
+                self.observe(True, LOCAL_URL)
+            else:
+                self.observe(False)
+        with patch.object(
+            self.db.availability_history, "append", wraps=self.db.availability_history.append
+        ) as writes:
+            self._close_window(self.window)
+        writes.assert_called_once()
+        self.assertEqual(len(writes.call_args.args[0]), 150)
+        events = self.db.availability_history.recent(self.router_id)
+        self.assertEqual(len(events), 150)
+        self.assertFalse(events[0].online)
+        self.assertEqual(len(self.controller._pending), 0)
+
     def test_transition_burst_is_persisted_by_one_timer_batch(self):
         with patch.object(
             self.db.availability_history,

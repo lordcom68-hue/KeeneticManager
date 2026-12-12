@@ -321,6 +321,7 @@ class RouterConnectionController:
         ).strip().lower()
         independently_reachable = (
             window.router_reachability.get(router_id) is True
+            and router_id not in window.stale_router_reachability
         )
 
         try:

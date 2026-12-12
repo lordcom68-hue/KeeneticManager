@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.services.firmware_catalog_service import FirmwareCatalogService
 from core.services.firmware_inspection_service import FirmwareInspectionService
@@ -23,6 +24,22 @@ class Clock:
 
 
 class FirmwareCatalogServiceTests(unittest.TestCase):
+    def test_catalog_import_rejects_invalid_encoding_and_bounded_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "report.json"
+            service = FirmwareCatalogService(path=root / "catalog.json")
+            source.write_bytes(bytes([255]))
+            invalid = service.import_from_file(source)
+            self.assertIn("корректным JSON", invalid.errors[0])
+
+            source.write_bytes(b" " * 17)
+            with patch.object(service, "MAX_IMPORT_BYTES", 16):
+                oversized = service.import_from_file(source)
+            self.assertIn("превышает", oversized.errors[0])
+            self.assertFalse(service.path.exists())
+
+
     @staticmethod
     def inspect(path: Path, *, version: bytes = b"5.01.C.2.0-2"):
         path.parent.mkdir(parents=True, exist_ok=True)

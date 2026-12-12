@@ -15,6 +15,7 @@ from core.services.rescue_mode_service import (
     RESCUER_MODE,
     RescueModeService,
 )
+from ui.controllers.router_rescue_mode_controller import RouterRescueModeController
 from ui.main_window import MainWindow
 from ui.widgets.rescue_mode_switch import RescueModeSwitch
 
@@ -210,6 +211,25 @@ class RescueModeSwitchTests(unittest.TestCase):
         self.assertEqual(monitor_states, ["handoff"])
         self.assertEqual(status_texts, ["● Переподключение"])
         self.assertEqual(messages, ["Ожидается KeenDNS"])
+        self.assertEqual(self.widget.status_label.text(), "● Подтверждение: Спасаемый")
+        self.assertIn("не подтверждает смену режима", self.widget.toolTip())
+        self.assertEqual(harness.pending_rescue_handoffs, {7})
+
+        # A fresh authorized snapshot (not the independent green availability
+        # status) confirms the change and unlocks the control.
+        fresh_context = self.context(wisp_enabled=True, wifi_enabled=False)
+        RouterRescueModeController(harness).resolve_pending_rescue_mode(
+            7,
+            SimpleNamespace(
+                internet_connections=fresh_context.wisp_connections,
+                wifi_networks=fresh_context.wifi_networks,
+            ),
+        )
+        self.assertEqual(harness.pending_rescue_modes, {})
+        self.assertEqual(harness.pending_rescue_handoffs, set())
+        self.assertTrue(self.widget.rescued_button.property("modeActive"))
+        self.assertTrue(self.widget.mixed_button.isEnabled())
+        self.assertNotIn("Подтверждение", self.widget.status_label.text())
 
     def test_failure_result_restores_previous_mode_and_buttons(self) -> None:
         initial_context = self.context(

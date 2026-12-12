@@ -5,10 +5,12 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest.mock import patch
 from pathlib import Path
 
 from core.services.firmware_inspection_service import (
     FirmwareInspectionCancelled,
+    FirmwareInspectionError,
     FirmwareInspectionService,
 )
 from ui.dialogs.firmware_inspection_dialog import FirmwareInspectionDialog
@@ -225,6 +227,28 @@ def build_fit(*, include_hashes: bool = True) -> bytes:
 
 
 class FirmwareInspectionServiceTests(unittest.TestCase):
+    def test_file_growth_during_inspection_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.bin"
+            image = build_uimage()
+            path.write_bytes(image)
+            changed = False
+
+            def progress(percent: int, _message: str) -> None:
+                nonlocal changed
+                if percent > 0 and not changed:
+                    with path.open("ab") as destination:
+                        destination.write(b"additional local bytes")
+                    changed = True
+
+            with (
+                patch.object(FirmwareInspectionService, "MAX_FILE_SIZE", len(image) + 1),
+                self.assertRaisesRegex(FirmwareInspectionError, "изменился"),
+            ):
+                FirmwareInspectionService.inspect(path, progress=progress)
+            self.assertTrue(changed)
+
+
     def inspect_bytes(self, data: bytes, name: str):  # type: ignore[no-untyped-def]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / name

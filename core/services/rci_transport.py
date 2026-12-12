@@ -369,9 +369,10 @@ class RciTransport:
             )
 
         if not (200 <= auth_response.status_code < 300):
-            raise KeeneticAuthenticationError(
-                "Авторизация не выполнена. "
-                f"HTTP-код: {auth_response.status_code}."
+            # Proxy/transport failures are not a rejection of credentials.
+            status = auth_response.status_code
+            raise KeeneticConnectionError(
+                f"Служба входа временно недоступна (HTTP {status})."
             )
 
     def reauthenticate(self) -> bool:
@@ -675,6 +676,10 @@ class RciTransport:
                         self._retry_backoff(attempt)
                         continue
 
+                # The active session answered 401/403 and was not renewed.
+                # A later queued operation must not reuse its session identity.
+                if self.session is current_session:
+                    self.close(clear_target=False)
                 if required:
                     raise KeeneticAuthenticationError(
                         "Сессия авторизации завершена."

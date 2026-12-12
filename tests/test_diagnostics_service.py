@@ -95,7 +95,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
             )
             self.assertNotIn("mws-roaming-secret", archive_text)
             self.assertNotIn("bridge-roaming-secret", archive_text)
-            self.assertEqual(manifest["security"]["redaction_version"], 4)
+            self.assertEqual(manifest["security"]["redaction_version"], 5)
             self.assertTrue(
                 manifest["security"]["wifi_roaming_secrets_removed"]
             )
@@ -451,6 +451,49 @@ class DiagnosticsServiceTests(unittest.TestCase):
                 "offline",
             )
 
+
+    def test_repeated_cache_export_never_mutates_or_relabels_live_collector(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            service = DiagnosticsService(
+                database=FakeDatabase(), history_root=root / "history", logs_root=root / "logs",
+            )
+            last_live = DiagnosticCollector()
+            last_live.record_snapshot("show/system", {"model": "cached router"})
+            service.save_snapshot_cache(router_id=12, collector=last_live)
+            live = DiagnosticCollector()
+            live.record_connection_attempt({"phase": "current", "success": True})
+            service.history_root.mkdir(exist_ok=True)
+            log = service.history_root / "connection_attempts_router_12.jsonl"
+            log.write_text('{"phase":"persisted","success":false}\n', encoding="utf-8")
+
+            for index in range(2):
+                archive_path = service.create_archive(destination=root / f"{index}.zip", router_id=12, collector=live)
+                with zipfile.ZipFile(archive_path) as archive:
+                    state = json.loads(archive.read("connection_state.json"))
+                    attempts = json.loads(archive.read("connection_attempts.json"))
+                self.assertEqual(state["snapshot_source"], "cached")
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(live.snapshots, {})
+                self.assertEqual(live.connection_attempts, [{"phase": "current", "success": True}])
+
+    def test_archive_skips_malformed_attempt_fields_without_losing_valid_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            history = root / "history"
+            history.mkdir()
+            (history / "connection_attempts_router_12.jsonl").write_text(
+                '{"endpoint":["malformed"],"phase":"broken"}\n'
+                '{"endpoint":"show/system","phase":"rci","success":false}\n',
+                encoding="utf-8",
+            )
+            service = DiagnosticsService(
+                database=FakeDatabase(), history_root=history, logs_root=root / "logs",
+            )
+            output = service.create_offline_archive(destination=root / "out.zip", router_id=12)
+            with zipfile.ZipFile(output) as archive:
+                attempts = json.loads(archive.read("connection_attempts.json"))
+            self.assertEqual(attempts, [{"endpoint":"show/system", "phase":"rci", "success":False}])
 
     def test_empty_explicit_summary_is_recovered_from_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

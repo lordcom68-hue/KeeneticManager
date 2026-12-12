@@ -45,7 +45,7 @@ def rescue_mode_action_completed(
 
     if handoff_pending:
         window.pending_rescue_handoffs.add(int(router_id))
-        window.rescue_mode_switch.set_busy(requested_mode)
+        window.rescue_mode_switch.set_busy(requested_mode, confirming=True)
         window.set_router_monitor_ui_state("handoff")
         window.status_label.setText("● Переподключение")
         window.statusBar().showMessage(message)

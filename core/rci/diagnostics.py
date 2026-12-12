@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from core.rci.export_privacy import (
     REDACTION_VERSION,
@@ -511,7 +512,7 @@ class DiagnosticCollector:
 
         return (
             path
-            / f"keenetic_diagnostic_{timestamp}.zip"
+            / f"keenetic_diagnostic_{timestamp}_{uuid4().hex[:12]}.zip"
         )
 
     def _read_export_logs(self, paths: list[str | Path]) -> list[tuple[Path, str | list[dict]]]:

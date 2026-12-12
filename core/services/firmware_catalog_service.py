@@ -301,14 +301,16 @@ class FirmwareCatalogService:
     ) -> FirmwareCatalogImportResult:
         path = Path(source)
         try:
-            if path.stat().st_size > self.MAX_IMPORT_BYTES:
+            with path.open("rb") as stream:
+                contents = stream.read(self.MAX_IMPORT_BYTES + 1)
+            if len(contents) > self.MAX_IMPORT_BYTES:
                 return FirmwareCatalogImportResult(
                     0,
                     0,
                     0,
                     ("Размер файла импорта превышает 8 МБ.",),
                 )
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(contents.decode("utf-8"))
         except OSError as error:
             return FirmwareCatalogImportResult(
                 0,
@@ -316,7 +318,7 @@ class FirmwareCatalogService:
                 0,
                 (f"Не удалось прочитать файл: {error}",),
             )
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return FirmwareCatalogImportResult(
                 0,
                 0,

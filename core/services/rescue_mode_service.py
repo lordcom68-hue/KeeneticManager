@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from core.services.router_endpoint import parse_endpoint
+
 
 RESCUER_MODE = "rescuer"
 RESCUED_MODE = "rescued"
@@ -241,6 +243,8 @@ class RescueModeService:
         self,
         mode: str,
         payload: Any,
+        *,
+        router_profile: dict[str, Any] | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
         requested_mode = str(mode or "").strip().lower()
         if requested_mode not in self.VALID_MODES:
@@ -359,6 +363,10 @@ class RescueModeService:
                     kind,
                     desired,
                 )
+                if expected_handoff_mode and router_profile is not None:
+                    expected_handoff_mode = self._configured_handoff_mode(
+                        router_profile, expected_handoff_mode
+                    )
             success, message, recovered, pending = self._set_state_confirmed(
                 kind,
                 target,
@@ -457,14 +465,14 @@ class RescueModeService:
             ],
         }
         if handoff_pending:
-            target_title = (
-                "KeenDNS"
-                if handoff_connection_mode == "keendns"
-                else "локальный адрес"
-            )
+            recovery_path = {
+                "keendns": "через KeenDNS",
+                "local": "через локальный адрес",
+                "auto": "по сохранённым адресам",
+            }[handoff_connection_mode]
             message = (
-                "Команда переключения отправлена. Текущий канал управления "
-                f"ожидаемо отключился; проверяю роутер через {target_title}."
+                "Команда переключения отправлена. "
+                f"Подтверждаю режим {recovery_path}."
             )
         self._record_mode_event(
             message,
@@ -662,6 +670,20 @@ class RescueModeService:
         if kind == "wisp" and "keendns" in connection_type:
             return "local"
         return ""
+
+    @staticmethod
+    def _configured_handoff_mode(router: dict[str, Any], preferred: str) -> str:
+        """Select a saved route without bypassing explicit connection preferences."""
+        profile_mode = str(router.get("connection_mode") or "auto").strip().lower()
+        if profile_mode not in {"local", "keendns", "auto"}:
+            profile_mode = "auto"
+        if profile_mode in {preferred, "auto"}:
+            remote = preferred == "keendns"
+            field = "keendns" if remote else "local_ip"
+            if parse_endpoint(router.get(field), remote=remote):
+                return preferred
+        # Fall back to the saved profile immediately, not after the handoff timeout.
+        return profile_mode
 
     def _last_failure_allows_handoff(
         self,

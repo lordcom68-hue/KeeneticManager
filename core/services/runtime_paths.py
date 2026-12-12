@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import os
-import shutil
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
 
 from core.app_profile import (
     APP_STORAGE_NAMESPACE,
     LEGACY_STORAGE_NAMESPACES,
 )
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,6 +49,33 @@ FATAL_LOG_PATH = LOGS_DIR / "fatal_python.log"
 LEGACY_DATABASE_DIR = PROJECT_ROOT / "database"
 
 
+def _last_database_write(path: Path) -> int:
+    latest = path.stat().st_mtime_ns
+    try:
+        # WAL can contain all recent committed changes, even before a
+        # checkpoint touches the main database.
+        latest = max(latest, path.with_name(f"{path.name}-wal").stat().st_mtime_ns)
+    except FileNotFoundError:
+        pass
+    return latest
+
+
+def _snapshot_sqlite(source: Path, destination: Path) -> None:
+    deadline = monotonic() + 5.0
+
+    def progress(status: int, _remaining: int, _total: int) -> None:
+        if status != sqlite3.SQLITE_DONE and monotonic() >= deadline:
+            raise sqlite3.OperationalError("Не удалось получить согласованную копию SQLite.")
+
+    with (
+        closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as reader,
+        closing(sqlite3.connect(destination, timeout=0.25)) as writer,
+    ):
+        reader.backup(writer, pages=128, progress=progress, sleep=0.05)
+        # The staged file must be self-contained before it is renamed.
+        writer.execute("PRAGMA journal_mode = DELETE").fetchone()
+
+
 def migrate_legacy_database(
     *,
     target: Path | None = None,
@@ -76,55 +105,59 @@ def migrate_legacy_database(
             ),
         )
 
-    existing_candidates = tuple(
-        path
-        for path in candidates
-        if path.is_file()
-        and path.resolve() != target_path.resolve()
-    )
-    if not existing_candidates:
-        return False
-    legacy_path = max(
-        existing_candidates,
-        key=lambda path: path.stat().st_mtime_ns,
-    )
-
     marker_path = target_path.parent / ".legacy_migration_complete"
     if marker_path.is_file():
         return False
 
+    existing_candidates = tuple(
+        path for path in candidates if path.is_file() and path.resolve() != target_path.resolve()
+    )
+    if not existing_candidates:
+        return False
+    legacy_path = max(existing_candidates, key=_last_database_write)
+
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    if (
-        target_path.is_file()
-        and target_path.stat().st_mtime_ns >= legacy_path.stat().st_mtime_ns
-    ):
+    target_exists = target_path.is_file()
+    if target_exists and _last_database_write(target_path) >= _last_database_write(legacy_path):
         marker_path.write_text(
-            "Existing user database is newer than the legacy copy.\n",
-            encoding="utf-8",
+            "Existing user database is newer than the legacy copy.\n", encoding="utf-8",
         )
         return False
 
-    if target_path.is_file():
-        backup_path = target_path.with_name(
-            f"{target_path.stem}.pre_legacy_migration{target_path.suffix}"
+    def target_has_sidecars() -> bool:
+        return any(
+            target_path.with_name(f"{target_path.name}{suffix}").exists()
+            for suffix in ("-wal", "-shm", "-journal")
         )
-        if not backup_path.exists():
-            shutil.copy2(target_path, backup_path)
 
-    temporary = target_path.with_suffix(
-        target_path.suffix + ".migrating"
-    )
-    try:
-        shutil.copy2(legacy_path, temporary)
+    # Replacing the main file of an active destination could attach unrelated
+    # journaling data to it. Leave the existing instance untouched.
+    if target_has_sidecars():
+        return False
+    with TemporaryDirectory(prefix=".sqlite-migration-", dir=target_path.parent) as stage:
+        temporary = Path(stage) / "replacement.db"
+        _snapshot_sqlite(legacy_path, temporary)
+        if target_has_sidecars():
+            return False
+        if target_path.is_file():
+            # Recheck after staging: another app may have written the target
+            # during the copy.
+            if not target_exists or _last_database_write(target_path) >= _last_database_write(legacy_path):
+                return False
+            backup_path = target_path.with_name(
+                f"{target_path.stem}.pre_legacy_migration{target_path.suffix}"
+            )
+            if not backup_path.exists():
+                prior = Path(stage) / "previous.db"
+                _snapshot_sqlite(target_path, prior)
+                if target_has_sidecars():
+                    return False
+                prior.replace(backup_path)
         temporary.replace(target_path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
     marker_path.write_text(
         (
             "Legacy database migration completed at "
             f"{datetime.now().astimezone().isoformat()}.\n"
-            f"Source: {legacy_path}\n"
         ),
         encoding="utf-8",
     )

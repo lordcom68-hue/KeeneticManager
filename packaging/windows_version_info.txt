@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'Keenetic Manager'),
           StringStruct('FileDescription', 'Keenetic router manager'),
-          StringStruct('FileVersion', '1.1.0-rc2'),
+          StringStruct('FileVersion', '1.1.0-rc3'),
           StringStruct('InternalName', 'KeeneticManager'),
           StringStruct('LegalCopyright', 'Keenetic Manager contributors'),
           StringStruct('OriginalFilename', 'KeeneticManager.exe'),
           StringStruct('ProductName', 'Keenetic Manager'),
-          StringStruct('ProductVersion', '1.1.0-rc2')
+          StringStruct('ProductVersion', '1.1.0-rc3')
         ]
       )
     ]),

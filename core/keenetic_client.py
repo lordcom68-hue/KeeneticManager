@@ -340,7 +340,7 @@ class KeeneticClient(WiredTopology):
 
         errors: list[str] = []
 
-        for base_url, connection_type in candidates:
+        for index, (base_url, connection_type) in enumerate(candidates):
             try:
                 self.transport.connect_candidate(
                     base_url=base_url,
@@ -363,7 +363,19 @@ class KeeneticClient(WiredTopology):
                 )
                 self.system_log_service.sync_cached_support()
 
-                return self.refresh()
+                first_snapshot = self.refresh()
+                if (
+                    not first_snapshot.success
+                    and first_snapshot.failure_kind != "authentication"
+                    and index + 1 < len(candidates)
+                ):
+                    # A successful login does not prove that the management
+                    # path can sustain a snapshot (e.g. right after link loss).
+                    errors.append(f"{base_url}: {first_snapshot.message}")
+                    self.close()
+                    self.transport.record_monitor_state("retrying", first_snapshot.message)
+                    continue
+                return first_snapshot
 
             except KeeneticAuthenticationError as error:
                 self.close()

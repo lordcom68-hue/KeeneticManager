@@ -249,7 +249,7 @@ class RescueModeSwitch(QFrame):
             + targets
         )
 
-    def set_busy(self, mode: str) -> None:
+    def set_busy(self, mode: str, *, confirming: bool = False) -> None:
         self._busy = True
         self._set_active_mode("")
         self.rescuer_button.setEnabled(False)
@@ -260,10 +260,15 @@ class RescueModeSwitch(QFrame):
             RESCUED_MODE: "Спасаемый",
             MIXED_MODE: "Смешанный",
         }.get(mode, "режим")
-        self.status_label.setText(f"● Включение: {title}")
+        phase = "Подтверждение" if confirming else "Включение"
+        self.status_label.setText(f"● {phase}: {title}")
         self.status_label.setProperty("modeState", "busy")
         self._refresh_style(self.status_label)
-        self.setToolTip("Роутер применяет новый режим работы.")
+        self.setToolTip(
+            "Команда отправлена. Ожидаем подключение и проверку режима. "
+            "Зелёный индикатор доступности ещё не подтверждает смену режима."
+            if confirming else "Роутер применяет новый режим работы."
+        )
 
     def clear(self) -> None:
         self._context = None

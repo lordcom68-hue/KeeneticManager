@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -141,13 +142,16 @@ class Workspace(QWidget):
         self.appearance.setText("Тёмная тема" if mode == "web" else "Светлая тема")
 
 
-class FleetOverview(QWidget):
+class FleetOverview(QScrollArea):
     add_requested = Signal()
     connect_requested = Signal()
 
     def __init__(self):
         super().__init__()
-        layout = QVBoxLayout(self)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
         layout.addWidget(label("СИСТЕМНЫЙ МОНИТОР", "workspaceKicker"))
@@ -192,6 +196,7 @@ class FleetOverview(QWidget):
         box.addWidget(self.action, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(panel)
         layout.addStretch()
+        self.setWidget(content)
         self.update_state([], None, {}, True, "", False)
 
     def _activate(self):

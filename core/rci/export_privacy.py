@@ -12,7 +12,7 @@ from os import PathLike
 from urllib.parse import unquote
 
 REDACTED = "[REDACTED]"
-REDACTION_VERSION = 4
+REDACTION_VERSION = 5
 
 # Keep only public RCI operation labels, not arbitrary endpoint paths or names.
 PUBLIC_ENDPOINTS = frozenset(
@@ -153,6 +153,13 @@ _SECRET_TERMS = {
     "x-ndm-challenge",
     "x-ndm-realm",
 }
+# Some RCI generators emit compound fields without hyphens, including
+# lower/all-uppercase WireGuard names (PRIVATEKEY / PRESHAREDKEY).
+_COMPACT_PRIVATE_FIELDS = {
+    field.replace("-", "")
+    for field in _IDENTITY_FIELDS | _OPAQUE_FIELDS | _SECRET_TERMS
+} | {"accesstoken", "refreshtoken", "clientsecret", "sharedsecret"}
+
 _SAFE_BOOLEAN_FIELDS = {
     "password-configured",
     "contains-local-paths",
@@ -246,7 +253,8 @@ def _key_name(key: str) -> str:
 def _private_key(key: str) -> bool:
     if key in _SAFE_BOOLEAN_FIELDS:
         return False
-    if key in _IDENTITY_FIELDS or key in _OPAQUE_FIELDS:
+    compact = key.replace("-", "")
+    if compact in _COMPACT_PRIVATE_FIELDS or compact.endswith(("privatekey", "presharedkey")):
         return True
     pieces = key.split("-")
     return (

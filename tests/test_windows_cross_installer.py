@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.build_windows_cross import build_installer, output_paths, PACKAGING
+from tools.build_windows_cross import PACKAGING, build_installer, complete_imports, output_paths
 
 
 class CrossInstallerTests(unittest.TestCase):
@@ -77,6 +77,35 @@ class CrossInstallerTests(unittest.TestCase):
             self.assertIn('Delete "$INSTDIR\\runtime\\Lib\\fixture.pyd"', content)
             self.assertIn('RMDir "$INSTDIR\\runtime\\Lib"', content)
             self.assertNotIn('RMDir /r', content)
+
+    def test_pe_check_completes_transitive_imports_and_accepts_windows_api_sets(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            payload, wheel = root / "payload", root / "wheel"
+            payload.mkdir()
+            wheel.mkdir()
+            (payload / "main.exe").touch()
+            for name in ("QtTest.dll", "QtDependency.dll"):
+                (wheel / name).write_bytes(name.encode())
+            imports = {
+                "main.exe": {"qttest.dll", "kernel32.dll", "api-ms-win-core-path-l1-1-0.dll"},
+                "QtTest.dll": {"qtdependency.dll", "dwmapi.dll"},
+                "QtDependency.dll": {"ole32.dll"},
+            }
+            target = payload / "qt"
+            with patch("tools.build_windows_cross.pe_imports", side_effect=lambda path: imports[path.name]):
+                complete_imports(payload, wheel, target)
+            self.assertEqual({p.name for p in target.iterdir()}, {"QtTest.dll", "QtDependency.dll"})
+
+    def test_pe_check_refuses_missing_non_system_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            payload = Path(d)
+            (payload / "main.exe").touch()
+            with (
+                patch("tools.build_windows_cross.pe_imports", return_value={"kernel32.dll", "absent.dll"}),
+                self.assertRaisesRegex(ValueError, r"absent\.dll.*main\.exe"),
+            ):
+                complete_imports(payload, payload / "unavailable-wheel", payload / "qt")
 
     def test_portable_configuration_cannot_enter_the_install_payload(self) -> None:
         with tempfile.TemporaryDirectory() as d:

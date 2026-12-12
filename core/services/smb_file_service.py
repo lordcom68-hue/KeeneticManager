@@ -299,7 +299,12 @@ class SmbSession:
             ) as local:
                 staged = Path(local.name)
                 with self._call("open_file", path, mode="rb", share_access="r") as remote:
-                    _copy(remote, local, control, f"Скачивание: {target.name}", size)
+                    copied = _copy(
+                        remote, local, control, f"Скачивание: {target.name}", size,
+                        exact_total=True,
+                    )
+                    if size is not None and copied != size:
+                        raise _download_size_error()
                 local.flush()
                 os.fsync(local.fileno())
             with control.publishing():
@@ -350,8 +355,13 @@ class SmbSession:
                         raise
 
 
+def _download_size_error() -> OSError:
+    return OSError("Размер скачанного файла отличается от ожидаемого. Обновите список и повторите.")
+
+
 def _copy(
     source: BinaryIO, destination: BinaryIO, control: SmbJobControl, label: str, total: int | None,
+    *, exact_total: bool = False,
 ) -> int:
     done = 0
     control.report(label, done, total)
@@ -361,6 +371,8 @@ def _copy(
         control.check()
         if not data:
             return done
+        if exact_total and total is not None and done + len(data) > total:
+            raise _download_size_error()
         chunk = memoryview(data)
         while chunk:
             control.check()

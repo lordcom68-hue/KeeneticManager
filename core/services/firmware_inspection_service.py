@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import lzma
+import os
 import re
+import stat
 import struct
 import zlib
 from dataclasses import asdict, dataclass
@@ -265,38 +267,39 @@ class FirmwareInspectionService:
         if not source.is_file():
             raise FirmwareInspectionError("Файл прошивки не найден.")
 
-        try:
-            size = source.stat().st_size
-        except OSError as error:
-            raise FirmwareInspectionError(
-                f"Не удалось прочитать свойства файла: {error}"
-            ) from error
-
-        if size < 64:
-            raise FirmwareInspectionError("Файл слишком мал для образа прошивки.")
-        if size > cls.MAX_FILE_SIZE:
-            raise FirmwareInspectionError(
-                "Размер файла превышает безопасный предел 256 МБ."
-            )
-
         cls._check_cancelled(cancelled)
         cls._report(progress, 0, "Чтение файла...")
         digest = hashlib.sha256()
         buffer = bytearray()
         try:
             with source.open("rb") as stream:
+                before = os.fstat(stream.fileno())
+                size = before.st_size
+                if not stat.S_ISREG(before.st_mode):
+                    raise FirmwareInspectionError("Выберите обычный файл прошивки.")
+                if size < 64:
+                    raise FirmwareInspectionError("Файл слишком мал для образа прошивки.")
+                if size > cls.MAX_FILE_SIZE:
+                    raise FirmwareInspectionError(
+                        "Размер файла превышает безопасный предел 256 МБ."
+                    )
                 while True:
-                    chunk = stream.read(cls.READ_CHUNK_SIZE)
+                    chunk = stream.read(min(cls.READ_CHUNK_SIZE, size - len(buffer) + 1))
                     if not chunk:
                         break
+                    if len(buffer) + len(chunk) > size:
+                        raise FirmwareInspectionError("Размер файла прошивки изменился при чтении.")
                     buffer.extend(chunk)
                     digest.update(chunk)
                     cls._check_cancelled(cancelled)
                     cls._report(
                         progress,
-                        min(20, int(len(buffer) * 20 / max(1, size))),
+                        min(20, int(len(buffer) * 20 / size)),
                         "Чтение файла...",
                     )
+                after = os.fstat(stream.fileno())
+                if len(buffer) != size or after.st_mtime_ns != before.st_mtime_ns:
+                    raise FirmwareInspectionError("Файл прошивки изменился при чтении.")
         except OSError as error:
             raise FirmwareInspectionError(
                 f"Не удалось прочитать файл прошивки: {error}"

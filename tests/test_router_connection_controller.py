@@ -161,6 +161,7 @@ class RouterConnectionControllerTests(unittest.TestCase):
             database=FakeDatabase(),
             routers=[{"id": 1, "name": "Synthetic router", "status": 0}],
             router_reachability={},
+            stale_router_reachability=set(),
             router_reachable_address={},
             connection_results={},
             last_monitor_results={},
@@ -311,6 +312,27 @@ class RouterConnectionControllerTests(unittest.TestCase):
 
         self.assertEqual(window.connection_results, {})
         self.assertEqual(calls["shown"], [])
+
+    def test_stale_positive_probe_does_not_override_confirmed_session_outage(self) -> None:
+        offline = SimpleNamespace(
+            success=False, message="offline", connection_state="offline",
+            confirmed_offline=True, transient_failure_suppressed=False,
+        )
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                controller, window, calls = self.make_controller()
+                controller.monitors[1] = FakeMonitor()
+                window.router_reachability[1] = True
+                if stale:
+                    window.stale_router_reachability.add(1)
+
+                controller.connection_completed(1, offline)
+
+                self.assertEqual(calls["item_status"], [(1, not stale)])
+                self.assertEqual(
+                    calls["persisted"],
+                    [{"router_id": 1, "is_online": False}] if stale else [],
+                )
 
     def test_transient_failure_preserves_snapshot_then_recovers(self) -> None:
         controller, window, calls = self.make_controller()

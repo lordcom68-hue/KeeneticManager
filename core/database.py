@@ -105,7 +105,8 @@ class Database:
         SQLite. Старое значение переносится в системный keyring, а в
         таблице остаётся только случайная ссылка credential_ref.
         """
-        with self.connection() as connection:
+        with self._credential_migration_rollback() as changed_credentials, self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             table_sql_row = connection.execute(
                 """
                 SELECT sql
@@ -189,7 +190,8 @@ class Database:
                     columns.add(column_name)
 
             if "password" in columns:
-                self._migrate_plaintext_passwords(connection)
+                connection.execute("PRAGMA secure_delete = ON")
+                self._migrate_plaintext_passwords(connection, changed_credentials)
 
             connection.execute(
                 """
@@ -286,11 +288,13 @@ class Database:
         в keyring для них не создаются. Метаданные роутеров сохраняются,
         а поле password очищается и файл переписывается через VACUUM.
         """
-        for backup_path in sorted(
-            self.database_path.parent.glob(
-                "routers_backup_*.db"
-            )
-        ):
+        directory = self.database_path.parent
+        pre_migration = self.database_path.with_name(
+            f"{self.database_path.stem}.pre_legacy_migration{self.database_path.suffix}"
+        )
+        for backup_path in sorted({*directory.glob("routers_backup_*.db"), pre_migration}):
+            if backup_path.is_symlink() or not backup_path.is_file():
+                continue
             if backup_path.resolve() == self.database_path.resolve():
                 continue
 
@@ -298,6 +302,7 @@ class Database:
 
             try:
                 connection = sqlite3.connect(backup_path)
+                connection.execute("PRAGMA secure_delete = ON")
                 table = connection.execute(
                     """
                     SELECT 1
@@ -339,90 +344,51 @@ class Database:
                 if connection is not None:
                     connection.close()
 
-    def _migrate_plaintext_passwords(
-        self,
-        connection: sqlite3.Connection,
-    ) -> None:
-        rows = connection.execute(
-            """
-            SELECT id, password, credential_ref
-            FROM routers
-            ORDER BY id
-            """
-        ).fetchall()
-
-        changed_credentials: list[
-            tuple[str, str | None]
-        ] = []
-
+    @contextmanager
+    def _credential_migration_rollback(self) -> Iterator[list[tuple[str, str | None]]]:
+        # This context surrounds SQLite's commit, not only its UPDATEs.
+        changed_credentials: list[tuple[str, str | None]] = []
         try:
-            for row in rows:
-                password = str(row["password"] or "")
-
-                if not password:
-                    continue
-
-                reference = str(
-                    row["credential_ref"] or ""
-                ).strip()
-
-                if not reference:
-                    reference = (
-                        self.credential_store.new_reference()
-                    )
-
-                old_secret = self.credential_store.get_password(
-                    reference,
-                    required=False,
-                )
-                self.credential_store.set_password(
-                    reference,
-                    password,
-                )
-                changed_credentials.append(
-                    (reference, old_secret)
-                )
-
-                connection.execute(
-                    """
-                    UPDATE routers
-                    SET credential_ref = ?, password = ''
-                    WHERE id = ?
-                    """,
-                    (
-                        reference,
-                        int(row["id"]),
-                    ),
-                )
-
+            yield changed_credentials
         except Exception as error:
-            connection.rollback()
-
-            for reference, old_secret in reversed(
-                changed_credentials
-            ):
+            for reference, old_secret in reversed(changed_credentials):
                 try:
                     if old_secret is None:
-                        self.credential_store.delete_password(
-                            reference,
-                            missing_ok=True,
-                        )
+                        self.credential_store.delete_password(reference, missing_ok=True)
                     else:
-                        self.credential_store.set_password(
-                            reference,
-                            old_secret,
-                        )
+                        self.credential_store.set_password(reference, old_secret)
                 except CredentialStoreError:
                     pass
-
             if isinstance(error, CredentialStoreError):
                 raise CredentialMigrationError(
                     "Не удалось перенести пароль роутера из SQLite "
                     "в Windows Credential Manager. Исходная база "
                     "оставлена без изменений."
                 ) from error
-
             raise
+
+    def _migrate_plaintext_passwords(
+        self,
+        connection: sqlite3.Connection,
+        changed_credentials: list[tuple[str, str | None]],
+    ) -> None:
+        rows = connection.execute(
+            "SELECT id, password, credential_ref FROM routers ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            password = str(row["password"] or "")
+            if not password:
+                continue
+            reference = str(row["credential_ref"] or "").strip()
+            if not reference:
+                reference = self.credential_store.new_reference()
+            old_secret = self.credential_store.get_password(reference, required=False)
+            changed_credentials.append((reference, old_secret))
+            self.credential_store.set_password(reference, password)
+            connection.execute(
+                "UPDATE routers SET credential_ref = ?, password = '' WHERE id = ?",
+                (reference, int(row["id"])),
+            )
 
     def rebuild_routers_table(self) -> None:
         with self.connection() as connection:
