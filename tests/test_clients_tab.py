@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -237,6 +239,109 @@ class ClientsTabTests(unittest.TestCase):
             self.assertFalse(hasattr(tab, "details_panel"))
         finally:
             tab.close()
+
+    def test_repeated_network_and_port_snapshots_skip_widget_updates(self) -> None:
+        tab = ClientsTab()
+        self.addCleanup(tab.close)
+        disabled_ports = [
+            {"kind": "ethernet", "interface_id": "GigabitEthernet0/4", "enabled": False}
+        ]
+        tab.set_networks(self.networks())
+        tab.set_ports(disabled_ports)
+
+        with ExitStack() as stack:
+            updates = [
+                stack.enter_context(patch.object(card, "update_client", wraps=card.update_client))
+                for card in tab._cards.values()
+            ]
+            insert = stack.enter_context(
+                patch.object(tab.cards_layout, "insertWidget", wraps=tab.cards_layout.insertWidget)
+            )
+            port_insert = stack.enter_context(
+                patch.object(
+                    tab.disabled_ports_layout, "insertWidget",
+                    wraps=tab.disabled_ports_layout.insertWidget,
+                )
+            )
+            tab.set_networks(self.networks())
+            tab.set_ports([dict(port) for port in disabled_ports])
+
+        for update in updates:
+            update.assert_not_called()
+        insert.assert_not_called()
+        port_insert.assert_not_called()
+
+    def test_only_changed_client_is_rendered_without_moving_preserved_rows(self) -> None:
+        tab = ClientsTab()
+        self.addCleanup(tab.close)
+        tab.resize(980, 540)
+        tab.show()
+        clients = [
+            {"mac": f"02:00:00:00:05:{n:02x}", "name": f"Client {n:02}", "ip": f"192.0.2.{n}"}
+            for n in range(1, 32)
+        ]
+        tab.set_clients(clients)
+        selected = clients[14]
+        selected_key = ClientCard.make_client_key(selected)
+        card = tab._cards[selected_key]
+        tab._select_client(selected)
+        if not card.toggle_button.isChecked():
+            card.toggle_button.click()
+        self.app.processEvents()
+        scroll = tab.list_scroll.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        position = scroll.maximum() // 2
+        scroll.setValue(position)
+        updated = [
+            dict(client, name="Changed client") if client is selected else dict(client)
+            for client in reversed(clients)
+        ]
+
+        with ExitStack() as stack:
+            updates = {
+                key: stack.enter_context(
+                    patch.object(item, "update_client", wraps=item.update_client)
+                )
+                for key, item in tab._cards.items()
+            }
+            insert = stack.enter_context(
+                patch.object(tab.cards_layout, "insertWidget", wraps=tab.cards_layout.insertWidget)
+            )
+            tab.set_clients(updated)
+            self.app.processEvents()
+
+        self.assertEqual({key: call.call_count for key, call in updates.items() if call.called},
+                         {selected_key: 1})
+        insert.assert_not_called()
+        self.assertIs(tab._cards[selected_key], card)
+        self.assertEqual(tab._selected_client_key, selected_key)
+        self.assertIn("Changed client", tab.selected_client_label.text())
+        self.assertFalse(card.extra_widget.isHidden())
+        self.assertEqual(scroll.value(), position)
+
+    def test_sort_moves_only_displaced_card_and_filter_reuses_widgets(self) -> None:
+        tab = ClientsTab()
+        self.addCleanup(tab.close)
+        tab.set_networks(self.networks())
+        tab.sort_combo.setCurrentIndex(tab.sort_combo.findData("name"))
+        cards = dict(tab._cards)
+        updated = self.networks()
+        updated[0]["clients"][1]["name"] = "AAA"
+        key = ClientCard.make_client_key(updated[0]["clients"][1])
+        with patch.object(tab.cards_layout, "insertWidget", wraps=tab.cards_layout.insertWidget) as insert:
+            tab.set_networks(updated)
+        insert.assert_called_once_with(0, cards[key])
+        self.assertIs(tab.cards_layout.itemAt(0).widget(), cards[key])
+
+        tab.search_input.setText("AAA")
+        self.assertIs(tab.cards_layout.itemAt(0).widget(), cards[key])
+        self.assertEqual(tab.cards_layout.indexOf(cards[next(k for k in cards if k != key)]), -1)
+        tab.search_input.clear()
+        self.assertEqual(tab._cards, cards)
+        self.assertEqual(
+            [tab.cards_layout.itemAt(i).widget() for i in range(len(cards))],
+            [cards[ClientCard.make_client_key(client)] for client in tab.filtered_clients()],
+        )
 
     def test_collapsed_card_only_renders_details_when_opened(self) -> None:
         client = {"mac": "02:00:00:00:04:02", "name": "Example", "ip": "192.0.2.42"}

@@ -1,0 +1,112 @@
+name: Windows release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_rc1_upgrade:
+        type: boolean
+        required: false
+        default: true
+        description: Test upgrading the exact published 1.1.0-rc1 Setup
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 20
+    outputs:
+      candidate: ${{ steps.identity.outputs.candidate }}
+    steps:
+      - name: Install Linux cross toolchain
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 python3-venv \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nsis
+
+      - name: Checkout the workflow revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build the distributed NSIS and portable packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cross-inputs
+          python3 -m venv dist/cross-tools
+          . dist/cross-tools/bin/activate
+          python -m pip install -c constraints-release.txt pefile
+          python tools/build_windows_cross.py --runtime-requirements \
+            > dist/cross-inputs/windows-requirements.txt
+          python -m pip install --target dist/cross-inputs/wheels \
+            --only-binary=:all: --no-deps --platform win_amd64 --implementation cp \
+            --python-version 3.14 -r dist/cross-inputs/windows-requirements.txt
+          curl --fail --location --retry 3 \
+            https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip \
+            --output dist/cross-inputs/python-embed.zip
+          python tools/build_windows_cross.py \
+            --python-embed dist/cross-inputs/python-embed.zip \
+            --wheel-tree dist/cross-inputs/wheels --output dist/windows-rc
+
+      - name: Name this run's exact binary pair
+        id: identity
+        shell: bash
+        run: printf 'candidate=windows-candidate-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Transfer untested inputs to the Windows job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.identity.outputs.candidate }}
+          path: |
+            dist/windows-rc/KeeneticManager-*-portable.zip
+            dist/windows-rc/KeeneticManager-*-Setup.exe
+            dist/windows-rc/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-smoke:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Checkout the same source revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Get the exact Linux-built inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.package.outputs.candidate }}
+          path: dist/verified-windows
+
+      - name: Test the unchanged Windows artifact bytes
+        shell: pwsh
+        env:
+          CHECK_RC1_UPGRADE: ${{ inputs.check_rc1_upgrade }}
+        run: |
+          $parameters = @{ ArtifactsRoot = 'dist/verified-windows' }
+          if ($env:CHECK_RC1_UPGRADE -eq 'true') {
+            $previous = Join-Path $env:RUNNER_TEMP 'keenetic-rc1-fixture.exe'
+            Invoke-WebRequest -Uri 'https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc1/KeeneticManager-1.1.0-rc1-Setup.exe' -OutFile $previous
+            $parameters.PreviousSetup = $previous
+          }
+          ./tools/verify_windows_cross.ps1 @parameters
+
+      - name: Retain only the verified release candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-tested-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/verified-windows/KeeneticManager-*-portable.zip
+            dist/verified-windows/KeeneticManager-*-Setup.exe
+            dist/verified-windows/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error

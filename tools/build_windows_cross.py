@@ -267,22 +267,36 @@ def output_paths(payload: Path) -> tuple[list[Path], list[Path]]:
 def build_installer(cwd: Path, payload: Path, output: Path, version: str, compiler: str) -> None:
     files, dirs = output_paths(payload)
 
-    def remove(path: Path, action: str) -> str:
-        return f'  {action} "$INSTDIR\\' + "\\".join(path.parts) + '"'
+    def nsis_path(path: Path) -> str:
+        return '"$INSTDIR\\' + "\\".join(path.parts) + '"'
+
+    def check_paths() -> str:
+        parents_first = sorted(dirs, key=lambda p: (len(p.parts), p))
+        return "\n".join(
+            f"    !insertmacro CheckTrackedPath {nsis_path(p)} {kind} reject"
+            for entries, kind in ((parents_first, 16), (files, 0))
+            for p in entries
+        )
 
     for path in (payload, output, ROOT / "assets/keenetic_manager.ico"):
         if any(c in str(path) for c in ("\"", "$", "\n", "\r")):
             raise ValueError("Choose a path without quotation, dollar or newline characters")
-    uninstall = [remove(p, "Delete") for p in files]
-    uninstall += [
-        remove(p, "RMDir") for p in sorted(dirs, key=lambda p: (len(p.parts), p), reverse=True)
+    remove_files = [f"  Delete {nsis_path(p)}" for p in files]
+    remove_dirs = [
+        f"  RMDir {nsis_path(p)}"
+        for p in sorted(dirs, key=lambda p: (len(p.parts), p), reverse=True)
     ]
+    # Leave room for the longest shipped filename under classic Win32 path APIs.
+    max_relative = max((len(p.as_posix()) for p in files), default=0)
+    max_install_path = 259 - 1 - max_relative
     (cwd / "setup.nsi").write_text(
         template(
             "setup.nsi.in",
             {"VERSION": version, "NUMERIC_DOTS": version.split("-")[0] + ".0",
              "PAYLOAD": str(payload), "OUTPUT": str(output),
-             "ICON": str(ROOT / "assets/keenetic_manager.ico"), "UNINSTALL": "\n".join(uninstall)},
+             "ICON": str(ROOT / "assets/keenetic_manager.ico"),
+             "UNINSTALL_FILES": "\n".join(remove_files), "UNINSTALL_DIRS": "\n".join(remove_dirs),
+             "CHECK_PATHS": check_paths(), "MAX_INSTALL_PATH": str(max_install_path)},
         ),
         encoding="utf-8-sig",
     )

@@ -76,6 +76,10 @@ class RouterCompatibilityServiceTests(unittest.TestCase):
 
         self.assertTrue(profile.cache_hit)
         self.assertEqual(profile.feature_state("system_log"), "unavailable")
+        evidence = {item.key: item.evidence for item in profile.features}
+        self.assertEqual(evidence["system_log"], "read_probe")
+        self.assertEqual(evidence["internet_management"], "inferred")
+        self.assertIn("не проверка операций", profile.to_dict()["evidence_note"])
 
     def test_firmware_change_invalidates_runtime_capability_cache(self) -> None:
         fixtures = self.fixtures()
@@ -97,6 +101,22 @@ class RouterCompatibilityServiceTests(unittest.TestCase):
 
         self.assertFalse(profile.cache_hit)
         self.assertEqual(profile.feature_state("system_log"), "unknown")
+
+    def test_old_cache_does_not_repeat_full_support_or_claim_a_probe(self) -> None:
+        version = self.fixtures()["sprinter_kos_5_1"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "compatibility.json"
+            service = RouterCompatibilityService(2, path=path, now=self.now)
+            old = service.assess(RouterCapabilities.from_version_data(version), version).to_dict()
+            old.update(schema_version=1, level_label="Полная поддержка", summary="Проверено")
+            for feature in old["features"]:
+                feature.pop("evidence")
+            path.write_text(json.dumps(old), encoding="utf-8")
+            cached = RouterCompatibilityService(2, path=path, now=self.now).profile
+        self.assertEqual(cached.level, "full")  # internal capability flag stays compatible
+        self.assertNotIn("Полная поддержка", cached.level_label)
+        self.assertNotEqual(cached.summary, "Проверено")
+        self.assertNotIn("read_probe", {item.evidence for item in cached.features})
 
     def test_corrupted_cache_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

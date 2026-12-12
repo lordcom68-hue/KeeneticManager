@@ -612,7 +612,10 @@ class RouterSelfCheckService:
             elif state in {"limited", "monitoring"}:
                 limited.append(label)
 
-        summary_parts = [f"Функций проверено: {len(features)}."]
+        summary_parts = [
+            f"Функций в профиле: {len(features)}.",
+            "Оценки по версии и компонентам не подтверждают операции управления.",
+        ]
         if limited:
             summary_parts.append(
                 "Ограничены: " + ", ".join(limited) + "."
@@ -628,7 +631,7 @@ class RouterSelfCheckService:
                 + "."
             )
         if not limited and not unavailable:
-            summary_parts.append("Основные функции доступны.")
+            summary_parts.append("В профиле нет явных ограничений основных функций.")
 
         status = "warning" if unavailable or limited else "passed"
         return RouterSelfCheckItem(

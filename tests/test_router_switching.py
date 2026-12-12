@@ -423,7 +423,8 @@ class RouterSwitchingTests(unittest.TestCase):
 
         self.assertIn("Ограниченная поддержка", label.text())
         self.assertEqual(label.property("supportMode"), "limited")
-        self.assertIn("Мониторинг устройства", feature_list.text())
+        self.assertIn("не проверка операций", label.text())
+        self.assertIn("по версии и компонентам", feature_list.text())
         self.assertIn("Управление Wi-Fi — Недоступно", feature_list.text())
 
     def test_background_update_keeps_user_selected_update_channel(self) -> None:

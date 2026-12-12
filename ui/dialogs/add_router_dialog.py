@@ -3,6 +3,8 @@ from __future__ import annotations
 from ui.web_style import set_adaptive_style
 from typing import Any
 
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,6 +25,8 @@ from ui.message_boxes import ask_yes_no
 
 
 class AddRouterDialog(QDialog):
+    CLOUD_PORTAL_URL = "https://keenetic.cloud/"
+
     CONNECTION_MODES = {
         "Автоматически": "auto",
         "Только локальный IP": "local",
@@ -202,6 +206,20 @@ class AddRouterDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form_layout)
+        if not self.is_edit_mode:
+            self.cloud_portal_button = QPushButton("Добавить по CID в Keenetic Cloud")
+            self.cloud_portal_button.setAutoDefault(False)
+            self.cloud_portal_button.setToolTip(
+                "Открыть официальный сайт Keenetic в браузере"
+            )
+            self.cloud_portal_button.clicked.connect(self._open_cloud_portal)
+            layout.addWidget(self.cloud_portal_button)
+            cloud_note = QLabel(
+                "По CID роутер добавляется в аккаунт Keenetic. "
+                "Для мониторинга в Manager укажите локальный IP или KeenDNS."
+            )
+            cloud_note.setWordWrap(True)
+            layout.addWidget(cloud_note)
         layout.addWidget(self.error_label)
         layout.addWidget(self.buttons)
 
@@ -210,6 +228,14 @@ class AddRouterDialog(QDialog):
         else:
             self.password_input.setPlaceholderText(
                 "Пароль администратора роутера"
+            )
+
+    def _open_cloud_portal(self) -> None:
+        if not QDesktopServices.openUrl(QUrl(self.CLOUD_PORTAL_URL)):
+            QMessageBox.information(
+                self,
+                "Keenetic Cloud",
+                f"Не удалось открыть браузер. Перейдите на {self.CLOUD_PORTAL_URL}",
             )
 
     def load_router_data(self) -> None:

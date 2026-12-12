@@ -949,7 +949,10 @@ class ClientCard(QFrame):
         self.port_button.show()
 
     def set_port_action_pending(self, pending: bool) -> None:
-        self._port_action_pending = bool(pending)
+        pending = bool(pending)
+        if self._port_action_pending == pending:
+            return
+        self._port_action_pending = pending
         self._update_port_button(
             self.client,
             str(

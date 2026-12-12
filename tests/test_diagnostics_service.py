@@ -95,7 +95,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
             )
             self.assertNotIn("mws-roaming-secret", archive_text)
             self.assertNotIn("bridge-roaming-secret", archive_text)
-            self.assertEqual(manifest["security"]["redaction_version"], 3)
+            self.assertEqual(manifest["security"]["redaction_version"], 4)
             self.assertTrue(
                 manifest["security"]["wifi_roaming_secrets_removed"]
             )
@@ -170,7 +170,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
                 }
                 self.assertFalse(required - names)
                 self.assertIn(
-                    "logs/operation_history_router_12.jsonl",
+                    "logs/operation_history.jsonl",
                     names,
                 )
                 self.assertIn("logs/crash_report.jsonl", names)
@@ -332,7 +332,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
             encoded = json.dumps(summary, ensure_ascii=False)
 
             self.assertEqual(summary["record_count"], 1)
-            self.assertEqual(summary["records"][0]["file_name"], "candidate.bin")
+            self.assertEqual(summary["records"][0]["file_name"], "[REDACTED]")
             self.assertNotIn(str(root), encoded)
             self.assertNotIn("file_path", encoded)
 
@@ -444,7 +444,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
             )
             self.assertEqual(
                 state["last_failure_url"],
-                "https://test.keenetic.pro/rci/show/system",
+                "[REDACTED]",
             )
             self.assertEqual(
                 state["last_connection_state"],
@@ -538,7 +538,7 @@ class DiagnosticsServiceTests(unittest.TestCase):
             )
             self.assertEqual(
                 state["last_attempt_url"],
-                "https://test.keenetic.pro",
+                "[REDACTED]",
             )
 
 

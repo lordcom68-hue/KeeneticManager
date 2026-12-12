@@ -2,18 +2,26 @@ from __future__ import annotations
 
 import copy
 import json
-import platform
 import re
-import sys
 import zipfile
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from core.rci.export_privacy import (
+    REDACTION_VERSION,
+    ExportRedactor,
+    extra_member,
+    is_json_lines,
+    log_member,
+    parse_json_lines,
+    snapshot_member,
+)
+from core.services.diagnostic_build_info import diagnostic_runtime_metadata
 
 REDACTED = "[REDACTED]"
-REDACTION_VERSION = 3
 
 _SECRET_KEY_PARTS = {
     "password",
@@ -79,15 +87,6 @@ _URI_CREDENTIAL_RE = re.compile(
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat()
-
-
-def _safe_name(value: str) -> str:
-    name = re.sub(
-        r"[^a-zA-Z0-9_.-]+",
-        "_",
-        str(value or "").strip().strip("/"),
-    )
-    return name or "snapshot"
 
 
 def _unique_archive_name(
@@ -515,16 +514,25 @@ class DiagnosticCollector:
             / f"keenetic_diagnostic_{timestamp}.zip"
         )
 
-    @staticmethod
-    def _json_bytes(value: Any) -> bytes:
-        safe = sanitize_value(value)
-
-        return json.dumps(
-            safe,
-            ensure_ascii=False,
-            indent=2,
-            default=str,
-        ).encode("utf-8")
+    def _read_export_logs(self, paths: list[str | Path]) -> list[tuple[Path, str | list[dict]]]:
+        logs: list[tuple[Path, str | list[dict]]] = []
+        for value in paths:
+            path = Path(value)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                with path.open("rb") as stream:
+                    raw = stream.read(self.MAX_LOG_BYTES + 1)
+                if len(raw) > self.MAX_LOG_BYTES:
+                    # Never export the trailing partial record.
+                    raw = raw[: self.MAX_LOG_BYTES].rpartition(b"\n")[0]
+                if not raw or b"\0" in raw:
+                    continue
+                text = raw.decode("utf-8-sig")
+            except (OSError, UnicodeError):
+                continue
+            logs.append((path, parse_json_lines(text) if is_json_lines(path.name) else text))
+        return logs
 
     def create_archive(
         self,
@@ -532,127 +540,77 @@ class DiagnosticCollector:
         *,
         metadata: dict[str, Any] | None = None,
         capabilities: Any = None,
-        application_logs: list[
-            str | Path
-        ] | None = None,
+        application_logs: list[str | Path] | None = None,
         extra_json_files: dict[str, Any] | None = None,
     ) -> Path:
-        archive_path = self._resolve_archive_path(
-            destination
-        )
-
-        safe_metadata = sanitize_value(
-            dict(metadata or {})
-        )
-        safe_capabilities = sanitize_value(
-            self._capabilities_dict(
-                capabilities
-            )
-        )
-
-        statistics = sanitize_value(
-            self.statistics_dict()
+        archive_path = self._resolve_archive_path(destination)
+        information = dict(metadata or {})
+        features = self._capabilities_dict(capabilities)
+        statistics = self.statistics_dict()
+        logs = self._read_export_logs(application_logs or [])
+        extras = extra_json_files or {}
+        redactor = ExportRedactor(
+            [
+                information, features, *extras.values(),
+                self.events, self.connection_attempts, *self.snapshots.values(),
+                *({"path": str(path), "file_name": path.name} for path, _ in logs),
+                *(log for _, log in logs if isinstance(log, list)),
+            ],
+            sanitize_text,
         )
 
         manifest = {
+            **diagnostic_runtime_metadata(),
             "created_at": _now_iso(),
-            "python": sys.version,
-            "platform": platform.platform(),
-            "metadata": safe_metadata,
-            "capabilities": safe_capabilities,
-            "snapshot_count": len(
-                self.snapshots
-            ),
-            "event_count": len(
-                self.events
-            ),
-            "connection_attempt_count": len(
-                self.connection_attempts
-            ),
-            "statistics": statistics,
+            "metadata": redactor.value(information),
+            "capabilities": redactor.value(features),
+            "snapshot_count": len(self.snapshots),
+            "event_count": len(self.events),
+            "connection_attempt_count": len(self.connection_attempts),
+            "statistics": redactor.value(statistics),
             "security": {
                 "redaction_version": REDACTION_VERSION,
                 "vpn_embedded_secrets_removed": True,
                 "wifi_roaming_secrets_removed": True,
+                "privacy_redaction": "network-and-user-identifiers",
             },
         }
 
-        with zipfile.ZipFile(
-            archive_path,
-            mode="w",
-            compression=zipfile.ZIP_DEFLATED,
-        ) as archive:
-            used_names: set[str] = set()
+        # Only expose a finished archive, including on error or cancellation.
+        with TemporaryDirectory(prefix=".keenetic-export-", dir=archive_path.parent) as working:
+            temporary = Path(working) / "diagnostics.zip"
+            with zipfile.ZipFile(temporary, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+                used_names: set[str] = set()
 
-            def write_json(filename: str, value: Any) -> None:
-                archive.writestr(
-                    _unique_archive_name(filename, used_names),
-                    self._json_bytes(value),
-                )
+                def write_bytes(filename: str, payload: bytes) -> None:
+                    archive.writestr(_unique_archive_name(filename, used_names), payload)
 
-            write_json("manifest.json", manifest)
-            write_json("events.json", self.events)
-            write_json("statistics.json", statistics)
-            write_json(
-                "connection_attempts.json",
-                self.connection_attempts,
-            )
+                def write_json(filename: str, payload: Any) -> None:
+                    write_bytes(filename, json.dumps(
+                        payload, ensure_ascii=False, indent=2, allow_nan=False,
+                    ).encode("utf-8"))
 
-            for filename, value in (
-                extra_json_files or {}
-            ).items():
-                safe_filename = str(filename or "").strip()
-                if not safe_filename:
-                    continue
-                if not safe_filename.lower().endswith(".json"):
-                    safe_filename += ".json"
-                write_json(
-                    safe_filename.replace("\\", "/"),
-                    value,
-                )
+                write_json("manifest.json", manifest)
+                write_json("events.json", redactor.value(self.events))
+                write_json("statistics.json", manifest["statistics"])
+                write_json("connection_attempts.json", redactor.value(self.connection_attempts))
 
-            for endpoint, snapshot in (
-                self.snapshots.items()
-            ):
-                filename = (
-                    _safe_name(endpoint)
-                    .replace("/", "_")
-                    .replace("\\", "_")
-                )
+                for index, (filename, value) in enumerate(extras.items(), 1):
+                    write_json(extra_member(filename, index), redactor.value(value))
 
-                write_json(
-                    f"snapshots/{filename}.json",
-                    snapshot,
-                )
+                for index, (endpoint, snapshot) in enumerate(self.snapshots.items(), 1):
+                    write_json(snapshot_member(endpoint, index), redactor.value(snapshot))
 
-            for log_value in application_logs or []:
-                log_path = Path(log_value)
+                for index, (path, log) in enumerate(logs, 1):
+                    member = log_member(path.name, index)
+                    if isinstance(log, list):
+                        safe_log = "".join(
+                            json.dumps(redactor.value(line), ensure_ascii=False, allow_nan=False) + "\n"
+                            for line in log
+                        )
+                    else:
+                        safe_log = redactor.text(log)
+                    write_bytes(member, safe_log.encode("utf-8"))
 
-                if (
-                    not log_path.is_file()
-                    or log_path.stat().st_size <= 0
-                ):
-                    continue
-
-                with log_path.open(
-                    "rb"
-                ) as stream:
-                    raw = stream.read(
-                        self.MAX_LOG_BYTES
-                    )
-
-                text = raw.decode(
-                    "utf-8",
-                    errors="replace",
-                )
-                safe_text = sanitize_text(text)
-
-                archive.writestr(
-                    _unique_archive_name(
-                        "logs/" + _safe_name(log_path.name),
-                        used_names,
-                    ),
-                    safe_text.encode("utf-8"),
-                )
-
+            temporary.replace(archive_path)
         return archive_path

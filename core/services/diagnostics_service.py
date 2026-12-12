@@ -665,7 +665,10 @@ class DiagnosticsService:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
-        return dict(value) if isinstance(value, dict) else {}
+        from core.services.router_compatibility_service import RouterCompatibilityProfile
+
+        profile = RouterCompatibilityProfile.from_dict(value)
+        return profile.to_dict() if profile else {}
 
     def load_self_check_summary(
         self,

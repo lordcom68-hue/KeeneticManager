@@ -4,9 +4,18 @@ SetCompressor /SOLID lzma
 CRCCheck force
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
+!include "Win\COM.nsh"
 Name "Keenetic Manager Preview"
 OutFile "@OUTPUT@"
-InstallDir "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
+!define DEFAULT_DIR "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
+!define PROFILE_DIR "$LOCALAPPDATA\KeeneticManager-Preview"
+!define INSTALL_MARKER ".keenetic-manager-preview-install"
+!define INSTALL_MARKER_TEXT "KeeneticManagerPreview/1"
+!define DESKTOP_LINK "$DESKTOP\Keenetic Manager Preview.lnk"
+!define DESKTOP_LINK_DESCRIPTION "Keenetic Manager Preview (ярлык установщика)"
+InstallDir "${DEFAULT_DIR}"
+AllowRootDirInstall false
 VIProductVersion "@NUMERIC_DOTS@"
 VIAddVersionKey /LANG=1049 "LegalCopyright" "See bundled licenses"
 VIAddVersionKey /LANG=1049 "ProductName" "Keenetic Manager Preview"
@@ -17,11 +26,128 @@ VIAddVersionKey /LANG=1049 "ProductVersion" "@VERSION@"
 !define MUI_ICON "@ICON@"
 !define MUI_UNICON "@ICON@"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Выберите отдельную пустую папку на локальном диске. При обновлении используйте папку текущей установки Preview."
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_SHOWREADME
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Создать ярлык на рабочем столе"
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
+
+Var RegisteredDir
+Var PathError
+
+; Win32 error 2/3 means not yet present; any other error is unsafe.
+!macro CheckTrackedPath PATH KIND FAILURE
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i .r8 ?e'
+  Pop $9
+  ${If} $8 == -1
+    ${If} $9 != 2
+    ${AndIf} $9 != 3
+      Goto ${FAILURE}
+    ${EndIf}
+  ${Else}
+    IntOp $9 $8 & 0x400
+    ${If} $9 != 0
+      Goto ${FAILURE}
+    ${EndIf}
+    IntOp $9 $8 & 0x10
+    ${If} $9 != ${KIND}
+      Goto ${FAILURE}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro RequireUnlockedFile PATH FAILURE
+  ; An exclusive write-capable open is also refused for a running Windows image.
+  ; OPEN_EXISTING tests the file without changing its data.
+  System::Call 'kernel32::CreateFileW(w "${PATH}", i 0xC0000000, i 0, p 0, i 3, i 0x80, p 0) p .r7 ?e'
+  Pop $8
+  ${If} $7 == -1
+    ${If} $8 != 2
+    ${AndIf} $8 != 3
+      Goto ${FAILURE}
+    ${EndIf}
+  ${Else}
+    System::Call 'kernel32::CloseHandle(p r7)'
+  ${EndIf}
+!macroend
+
+!macro DefinePathChecks PREFIX
+Function ${PREFIX}CheckSafePaths
+  StrCpy $PathError "Выберите другую папку: путь недоступен, слишком длинный, ведёт через ссылку или используется другим приложением."
+  StrCpy $0 $INSTDIR 2 1
+  StrCmp $0 ":\" 0 reject
+  ; NSIS's GetFullPathName instruction additionally requires the final path
+  ; component to exist. Use Win32 path normalization so a fresh folder works.
+  StrCpy $0 $INSTDIR
+  System::Call 'kernel32::GetFullPathNameW(w r0, i ${NSIS_MAX_STRLEN}, w .r3, p 0) i .r4'
+  IntCmp $4 0 reject reject 0
+  IntCmp $4 ${NSIS_MAX_STRLEN} reject 0 reject
+  StrCpy $INSTDIR $3
+  StrCpy $0 $INSTDIR 2 1
+  StrCmp $0 ":\" 0 reject
+  StrLen $0 $INSTDIR
+  IntCmp $0 3 reject reject 0
+  IntCmp $0 @MAX_INSTALL_PATH@ 0 0 reject
+  StrCpy $1 $INSTDIR 3
+  System::Call 'kernel32::GetDriveTypeW(w r1) i .r2'
+  ${If} $2 != 2
+  ${AndIf} $2 != 3
+    Goto reject
+  ${EndIf}
+  ; Use the same spelling for a selection ending with a backslash.
+  StrCpy $0 $INSTDIR 1 -1
+  StrCmp $0 "\" 0 +2
+  StrCpy $INSTDIR $INSTDIR -1
+  StrCpy $0 $INSTDIR
+  ancestors:
+    StrCmp $0 "${PROFILE_DIR}" reject
+    StrCmp $0 "$WINDIR" reject
+    !insertmacro CheckTrackedPath "$0" 16 reject
+    StrLen $1 $0
+    IntCmp $1 3 descendants reject 0
+    ${GetParent} "$0" $1
+    StrCmp $0 $1 reject
+    ; GetParent can produce C: for an immediate child of the drive.
+    StrLen $2 $1
+    IntCmp $2 2 0 +2 +2
+    StrCpy $1 "$1\"
+    StrCpy $0 $1
+    Goto ancestors
+  descendants:
+    !insertmacro CheckTrackedPath "$INSTDIR\${INSTALL_MARKER}" 0 reject
+    !insertmacro CheckTrackedPath "$INSTDIR\Uninstall.exe" 0 reject
+@CHECK_PATHS@
+    StrCpy $PathError ""
+  reject:
+FunctionEnd
+
+Function ${PREFIX}CheckAppClosed
+  StrCpy $PathError "Закройте Keenetic Manager Preview и повторите установку или удаление. Один из файлов программы занят или защищён от записи."
+  !insertmacro RequireUnlockedFile "$INSTDIR\KeeneticManager.exe" locked
+  !insertmacro RequireUnlockedFile "$INSTDIR\runtime\pythonw.exe" locked
+  StrCpy $PathError ""
+  locked:
+FunctionEnd
+
+Function ${PREFIX}HasInstallMarker
+  StrCpy $0 ""
+  ClearErrors
+  FileOpen $1 "$INSTDIR\${INSTALL_MARKER}" r
+  IfErrors done
+  FileRead $1 $0
+  FileClose $1
+  done:
+FunctionEnd
+!macroend
+!insertmacro DefinePathChecks ""
+!insertmacro DefinePathChecks "un."
 
 ; Do not traverse reparse points during upgrade cleanup of our previous wheel metadata.
 !macro SkipReparse PATH EXIT_LABEL
@@ -66,26 +192,209 @@ Function RemovePreviousQtMetadata
   done:
 FunctionEnd
 
+Function CheckDestination
+  Call CheckSafePaths
+  StrCmp $PathError "" 0 done
+  IfFileExists "$INSTDIR\portable.flag" portable
+  IfFileExists "$INSTDIR\portable_profile.json" portable
+  StrCmp $RegisteredDir "" fresh
+  StrCmp $INSTDIR $RegisteredDir 0 move
+  Call HasInstallMarker
+  StrCmp $0 "${INSTALL_MARKER_TEXT}" ready
+  ; RC1 did not have a marker. Only the registered directory may use the
+  ; compatibility fallback, and a portable folder was already excluded.
+  IfFileExists "$INSTDIR\KeeneticManager.exe" 0 no_legacy
+  IfFileExists "$INSTDIR\Uninstall.exe" 0 no_legacy
+  IfFileExists "$INSTDIR\app\release_profile.json" 0 no_legacy
+  IfFileExists "$INSTDIR\runtime\pythonw.exe" ready no_legacy
+
+  fresh:
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\*"
+    IfErrors absent_or_empty
+  next_entry:
+    StrCmp $1 "." skip
+    StrCmp $1 ".." skip
+    FindClose $0
+    Goto not_empty
+  skip:
+    ClearErrors
+    FindNext $0 $1
+    IfErrors close
+    Goto next_entry
+  close:
+    FindClose $0
+    Goto ready
+  absent_or_empty:
+    ; NSIS FindFirst does not report why it failed. A Win32 check keeps an
+    ; inaccessible directory from being mistaken for a new/empty one.
+    System::Alloc 592
+    Pop $4
+    StrCmp $4 0 not_empty
+    System::Call 'kernel32::FindFirstFileW(w "$INSTDIR\*", p r4) p .r5 ?e'
+    Pop $6
+    System::Free $4
+    ${If} $5 != -1
+      System::Call 'kernel32::FindClose(p r5)'
+      Goto not_empty
+    ${EndIf}
+    StrCmp $6 2 ready
+    StrCmp $6 3 ready not_empty
+  portable:
+    StrCpy $PathError "Этот путь занят переносимой версией. Выберите отдельную папку для установки."
+    Goto done
+  move:
+    StrCpy $PathError "Обновление нужно установить в текущую папку Preview. Чтобы перенести программу, удалите Preview, затем установите в новую папку. Профиль и настройки сохранятся."
+    Goto done
+  no_legacy:
+    StrCpy $PathError "Текущая папка установки не опознана. Не удалось безопасно обновить Preview."
+    Goto done
+  not_empty:
+    StrCpy $PathError "Папка недоступна или содержит файлы. Выберите новую или пустую отдельную папку."
+    Goto done
+  ready:
+    StrCpy $PathError ""
+  done:
+FunctionEnd
+
+Function RejectDestination
+  IfSilent +2
+  MessageBox MB_ICONSTOP|MB_OK "$PathError"
+  SetErrorLevel 2
+  Abort
+FunctionEnd
+
+Function DirectoryLeave
+  Call CheckDestination
+  StrCmp $PathError "" +2
+  Call RejectDestination
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${IsNativeAMD64}
-    MessageBox MB_ICONSTOP "Эта сборка предназначена для Windows x64."
-    Abort
+    StrCpy $PathError "Эта сборка предназначена для Windows x64."
+    Call RejectDestination
   ${EndIf}
   SetShellVarContext current
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
   SetRegView 64
+  ReadRegStr $RegisteredDir HKCU "${KEY}" "InstallLocation"
+  StrCmp $RegisteredDir "" initialized
+  GetFullPathName $RegisteredDir "$RegisteredDir"
+  ; NSIS honors /D= before .onInit. Only replace the normal default.
+  StrCmp $INSTDIR "${DEFAULT_DIR}" 0 initialized
+  StrCpy $INSTDIR $RegisteredDir
+  initialized:
 FunctionEnd
+
 Function un.onInit
   SetShellVarContext current
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Keenetic Manager Preview"
   SetRegView 64
+  ; NSIS supplies the original directory even when it runs a temporary copy.
+  ; Compare it with the registered path instead of rewriting $INSTDIR.
+  ReadRegStr $RegisteredDir HKCU "${KEY}" "InstallLocation"
+  StrCmp $RegisteredDir "" reject
+  GetFullPathName $RegisteredDir "$RegisteredDir"
+  Call un.CheckSafePaths
+  StrCmp $PathError "" 0 reject
+  StrCmp $INSTDIR $RegisteredDir 0 reject
+  Call un.HasInstallMarker
+  StrCmp $0 "${INSTALL_MARKER_TEXT}" known
+  reject:
+    StrCpy $PathError "Эта папка не опознана как текущая установка Keenetic Manager Preview. Файлы не удалены."
+    Goto stop
+  known:
+    Call un.CheckAppClosed
+    StrCmp $PathError "" verified
+  stop:
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "$PathError"
+    SetErrorLevel 2
+    Abort
+  verified:
 FunctionEnd
+
+Function CreateDesktopShortcut
+  IfSilent done
+  StrCpy $0 "${DESKTOP_LINK}"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1 ?e'
+  Pop $2
+  StrCmp $1 -1 0 done
+  StrCmp $2 2 0 done
+  ; Create privately, then publish the .lnk without replacing any existing file.
+  InitPluginsDir
+  StrCpy $1 "$PLUGINSDIR\KeeneticManager-desktop.lnk"
+  ClearErrors
+  CreateShortCut "$1" "$INSTDIR\KeeneticManager.exe" "" "" "" "" "" "${DESKTOP_LINK_DESCRIPTION}"
+  IfErrors failed
+  System::Call 'kernel32::CopyFileW(w r1, w r0, i 1) i .r2'
+  StrCmp $2 0 failed
+  WriteRegStr HKCU "${KEY}" "DesktopShortcut" "$0"
+  Goto done
+  failed:
+    MessageBox MB_ICONINFORMATION|MB_OK "Не удалось создать ярлык на рабочем столе. Программа установлена, её можно открыть из меню «Пуск»."
+  done:
+FunctionEnd
+
+Function un.RemoveDesktopShortcut
+  ; Require this install's record, an ordinary file, and our link's live metadata.
+  ReadRegStr $0 HKCU "${KEY}" "DesktopShortcut"
+  StrCmp $0 "${DESKTOP_LINK}" 0 done
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  StrCmp $1 -1 done
+  IntOp $1 $1 & 0x410 ; FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+  StrCmp $1 0 0 done
+  System::Call 'ole32::CoInitialize(p 0) i .r4'
+  IntCmp $4 0 com_ready done com_ready ; S_OK and S_FALSE both need CoUninitialize.
+  com_ready:
+    StrCpy $5 0
+    !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLinkW} r1 ""
+    StrCmp $1 0 close_com
+    ${IUnknown::QueryInterface} $1 '("${IID_IPersistFile}", .r2)'
+    StrCmp $2 0 close_link
+    ${IPersistFile::Load} $2 '(r0,${STGM_READ}).r3'
+    ${IUnknown::Release} $2 ""
+    StrCmp $3 0 0 close_link
+    ${IShellLink::GetDescription} $1 '(.r2,${NSIS_MAX_STRLEN}).r3'
+    StrCmp $3 0 0 close_link
+    StrCmpS $2 "${DESKTOP_LINK_DESCRIPTION}" 0 close_link
+    ; SLGP_RAWPATH reads an absolute stored target even after the app was removed.
+    ${IShellLink::GetPath} $1 '(.r2,${NSIS_MAX_STRLEN},0,4).r3'
+    StrCmp $3 0 0 close_link
+    StrCmp $2 "$INSTDIR\KeeneticManager.exe" 0 close_link
+    StrCpy $5 1
+  close_link:
+    ${IUnknown::Release} $1 ""
+  close_com:
+    System::Call 'ole32::CoUninitialize()'
+  StrCmp $5 1 0 done
+  Delete "$0"
+  done:
+FunctionEnd
+
 Section "Keenetic Manager Preview"
+  ; The directory page is skipped on /S, so enforce the same checks here.
+  Call CheckDestination
+  StrCmp $PathError "" +2
+  Call RejectDestination
+  Call CheckAppClosed
+  StrCmp $PathError "" +2
+  Call RejectDestination
+  ClearErrors
   SetOutPath "$INSTDIR"
+  IfErrors write_failed
   SetOverwrite on
   File /r "@PAYLOAD@/*"
-  Call RemovePreviousQtMetadata
+  IfErrors write_failed
+  ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors write_failed
+  FileOpen $0 "$INSTDIR\${INSTALL_MARKER}" w
+  IfErrors write_failed
+  FileWrite $0 "${INSTALL_MARKER_TEXT}"
+  FileClose $0
+  IfErrors write_failed
+  Call RemovePreviousQtMetadata
+  ClearErrors
   CreateShortCut "$SMPROGRAMS\Keenetic Manager Preview.lnk" "$INSTDIR\KeeneticManager.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "Keenetic Manager Preview"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "@VERSION@"
@@ -95,12 +404,32 @@ Section "Keenetic Manager Preview"
   WriteRegStr HKCU "${KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+  IfErrors write_failed
+  Goto installed
+  write_failed:
+    StrCpy $PathError "Не удалось записать все файлы. Закройте Keenetic Manager Preview и проверьте доступ к папке установки."
+    Call RejectDestination
+  installed:
 SectionEnd
+
 Section "Uninstall"
   SetOutPath "$TEMP"
-  Delete "$SMPROGRAMS\Keenetic Manager Preview.lnk"
-  DeleteRegKey HKCU "${KEY}"
-@UNINSTALL@
+  ; Delete only files from this build. Other files keep their directories.
+  ClearErrors
+@UNINSTALL_FILES@
+  IfErrors busy
+@UNINSTALL_DIRS@
+  Delete "$INSTDIR\${INSTALL_MARKER}"
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$SMPROGRAMS\Keenetic Manager Preview.lnk"
+  Call un.RemoveDesktopShortcut
+  DeleteRegKey HKCU "${KEY}"
   RMDir "$INSTDIR"
+  Goto uninstalled
+  busy:
+    IfSilent +2
+    MessageBox MB_ICONSTOP|MB_OK "Не все файлы удалось удалить. Закройте Keenetic Manager Preview и повторите удаление."
+    SetErrorLevel 2
+    Abort
+  uninstalled:
 SectionEnd

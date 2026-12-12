@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -22,6 +23,26 @@ class AddRouterDialogCredentialTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_cid_button_opens_only_official_portal_without_private_fields(self):
+        dialog = AddRouterDialog()
+        self.addCleanup(dialog.close)
+        dialog.name_input.setText("Private name")
+        dialog.username_input.setText("private-user")
+        dialog.password_input.setText("private-password")
+
+        with patch("ui.dialogs.add_router_dialog.QDesktopServices.openUrl", return_value=True) as op:
+            dialog.cloud_portal_button.click()
+
+        op.assert_called_once()
+        self.assertEqual(op.call_args.args[0].toString(), "https://keenetic.cloud/")
+        self.assertEqual(dialog.result(), 0)
+        self.assertEqual(dialog.password_input.text(), "private-password")
+
+    def test_cid_button_is_not_displayed_when_editing_an_existing_router(self):
+        dialog = AddRouterDialog(router_data={})
+        self.addCleanup(dialog.close)
+        self.assertFalse(hasattr(dialog, "cloud_portal_button"))
 
     def test_edit_dialog_never_prefills_saved_password(self) -> None:
         dialog = AddRouterDialog(

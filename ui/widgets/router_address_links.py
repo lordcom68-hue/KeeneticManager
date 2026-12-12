@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import html
-from core.services.router_endpoint import parse_endpoint
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QUrl, Signal
@@ -11,12 +10,16 @@ from PySide6.QtGui import (
     QPalette,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QLabel,
     QMenu,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+
+
+from core.services.router_endpoint import parse_endpoint
 
 
 UrlOpener = Callable[[QUrl], bool]
@@ -152,9 +155,13 @@ class RouterAddressLink(QLabel):
                 self.web_url,
                 quote=True,
             )
+            # QLabel's rich-text document caches the anchor color when it
+            # parses the HTML. Make it part of the markup so a palette change
+            # can reparse it rather than leave it in the previous theme.
+            color = QApplication.palette().color(QPalette.ColorRole.Link).name()
             self.setText(
                 f"<span>{caption}: "
-                f'<a href="{escaped_url}">'
+                f'<a href="{escaped_url}" style="color: {color}">'
                 f"{escaped_address}</a></span>"
             )
             self.setToolTip(
@@ -173,34 +180,22 @@ class RouterAddressLink(QLabel):
                 "HTTP и HTTPS."
             )
 
-    def update_link_palette(self) -> None:
-        palette = self.palette()
-        palette.setColor(
-            QPalette.ColorRole.Link,
-            palette.color(
-                QPalette.ColorRole.Highlight
-            ),
-        )
-        palette.setColor(
-            QPalette.ColorRole.LinkVisited,
-            palette.color(
-                QPalette.ColorRole.Highlight
-            ),
-        )
-        self.setPalette(palette)
-
-    def showEvent(self, event) -> None:
-        self.update_link_palette()
-        super().showEvent(event)
-
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
 
-        if event.type() in {
-            QEvent.Type.PaletteChange,
-            QEvent.Type.StyleChange,
-        }:
-            self.update_link_palette()
+        if event.type() not in {QEvent.Type.PaletteChange, QEvent.Type.StyleChange}:
+            return
+        if not getattr(self, "_address", "") or not self.can_open:
+            return
+
+        # Qt uses UTF-16 offsets. Restore the user's selection if new HTML
+        # reset it, including addresses containing supplementary characters.
+        previous_text = self.text()
+        start = self.selectionStart()
+        selection = self.selectedText()
+        self.refresh_text()
+        if start >= 0 and selection and self.text() != previous_text:
+            self.setSelection(start, len(selection.encode("utf-16-le")) // 2)
 
     def open_in_browser(
         self,

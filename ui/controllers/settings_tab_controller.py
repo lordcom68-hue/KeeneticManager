@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from core.services.router_compatibility_service import EVIDENCE_LABELS, EVIDENCE_NOTE, LEVEL_LABELS
+
 import re
 from typing import Any
 
@@ -382,12 +384,12 @@ class SettingsTabController:
         if isinstance(profile, dict) and profile.get("features"):
             level = str(profile.get("level") or "monitoring")
             level_label = str(
-                profile.get("level_label") or "Только мониторинг"
+                LEVEL_LABELS.get(level, LEVEL_LABELS["monitoring"])
             )
             summary = str(profile.get("summary") or "").strip()
             release = str(profile.get("release") or "").strip()
             cache_note = (
-                " · профиль подтверждён из кэша"
+                " · по сохранённым данным"
                 if profile.get("cache_hit")
                 else ""
             )
@@ -396,7 +398,7 @@ class SettingsTabController:
                 text += f" · KeeneticOS {release}"
             if summary:
                 text += f"\n{summary}"
-            text += cache_note
+            text += f"{cache_note}\n{EVIDENCE_NOTE}"
             self.window.settings_compatibility_label.setText(text)
             support_mode = level
             capability_lines: list[str] = []
@@ -416,8 +418,11 @@ class SettingsTabController:
                 state_label = str(
                     raw_feature.get("state_label") or "Определяется"
                 )
+                source = EVIDENCE_LABELS.get(str(raw_feature.get("evidence") or ""))
+                if source is None:
+                    source = EVIDENCE_LABELS["not_probed" if state == "unknown" else "inferred"]
                 capability_lines.append(
-                    f"{state_icons.get(state, '…')} {label} — {state_label}"
+                    f"{state_icons.get(state, '…')} {label} — {state_label} ({source})"
                 )
                 detail = str(raw_feature.get("detail") or "").strip()
                 if detail:
@@ -454,8 +459,7 @@ class SettingsTabController:
         ).strip().lower()
         if mode == "mws":
             text = (
-                "Полная поддержка: мониторинг и управление Wi‑Fi "
-                "через MWS."
+                "Обнаружен MWS: доступность операций управления Wi‑Fi не проверена."
             )
             support_mode = "supported"
         elif mode == "legacy":

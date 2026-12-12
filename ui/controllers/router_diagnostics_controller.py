@@ -355,13 +355,6 @@ class RouterDiagnosticsController:
             "reachability_checks_enabled": bool(window.reachability_checkbox.isChecked()),
             "selected_router_id": window.get_selected_router_id(),
             "developer_mode_enabled": bool(window.developer_mode_checkbox.isChecked()),
-            "last_diagnostic_directory": str(
-                window.settings.value(
-                    "developer/last_directory",
-                    "",
-                )
-                or ""
-            ),
         }
 
     def create_diagnostic_archive(self) -> None:

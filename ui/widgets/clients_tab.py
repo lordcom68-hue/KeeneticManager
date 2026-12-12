@@ -147,7 +147,7 @@ class ClientsTab(QWidget):
         self._cards: dict[str, ClientCard] = {}
         self._port_buttons: dict[str, QPushButton] = {}
         self._pending_port_interfaces: set[str] = set()
-        self._client_orders: dict[int | None, list[str]] = {}
+        self._client_orders: dict[int | None, dict[str, int]] = {}
         self._selected_client_key: str | None = None
         self._wifi_action_pending = False
 
@@ -345,17 +345,18 @@ class ClientsTab(QWidget):
         self,
         networks: list[dict[str, Any]] | None,
     ) -> None:
-        self._clients = self.collect_clients(networks or [])
-        self._remember_client_order()
-        self._update_summary()
-        self._apply_filter()
-        self._render_disabled_ports()
+        self._set_client_inventory(self.collect_clients(networks or []))
 
     def set_clients(
         self,
         clients: list[dict[str, Any]] | None,
     ) -> None:
-        self._clients = self._deduplicate_clients(clients or [])
+        self._set_client_inventory(self._deduplicate_clients(clients or []))
+
+    def _set_client_inventory(self, clients: list[dict[str, Any]]) -> None:
+        if clients == self._clients:
+            return
+        self._clients = clients
         self._remember_client_order()
         self._update_summary()
         self._apply_filter()
@@ -365,12 +366,14 @@ class ClientsTab(QWidget):
         self,
         ports: list[dict[str, Any]] | None,
     ) -> None:
-        self._ports = [
+        normalized = [
             dict(port)
             for port in (ports or [])
             if isinstance(port, dict)
         ]
-        self._render_disabled_ports()
+        if normalized != self._ports:
+            self._ports = normalized
+            self._render_disabled_ports()
 
     def clear(self, *, reset_controls: bool = False) -> None:
         self._clients = []
@@ -855,14 +858,9 @@ class ClientsTab(QWidget):
         )
 
     def _remember_client_order(self) -> None:
-        order = self._client_orders.setdefault(
-            self._router_id,
-            [],
-        )
+        order = self._client_orders.setdefault(self._router_id, {})
         for client in self._clients:
-            key = ClientCard.make_client_key(client)
-            if key not in order:
-                order.append(key)
+            order.setdefault(ClientCard.make_client_key(client), len(order))
 
     @staticmethod
     def _matches_filter(
@@ -912,6 +910,11 @@ class ClientsTab(QWidget):
 
     def _sort_key(self, client: dict[str, Any]) -> tuple[Any, ...]:
         sort_id = str(self.sort_combo.currentData() or "stable")
+        if sort_id == "stable":
+            order = self._client_orders.setdefault(self._router_id, {})
+            key = ClientCard.make_client_key(client)
+            return (order.setdefault(key, len(order)), key)
+
         name = str(
             client.get("name")
             or client.get("hostname")
@@ -919,19 +922,6 @@ class ClientsTab(QWidget):
             or ""
         ).lower()
         mac = str(client.get("mac") or "").lower()
-
-        if sort_id == "stable":
-            order = self._client_orders.setdefault(
-                self._router_id,
-                [],
-            )
-            key = ClientCard.make_client_key(client)
-            try:
-                position = order.index(key)
-            except ValueError:
-                order.append(key)
-                position = len(order) - 1
-            return (position, key)
 
         if sort_id == "name":
             return (name, mac)
@@ -972,15 +962,22 @@ class ClientsTab(QWidget):
             for client in self._clients
         }
 
-        for key in list(self._cards):
-            if key in all_by_key:
-                continue
-            card = self._cards.pop(key)
-            self.cards_layout.removeWidget(card)
-            card.deleteLater()
+        visible_order = [ClientCard.make_client_key(client) for client in filtered]
+        visible_keys = set(visible_order)
+        layout_changed = False
 
-        for client in self._clients:
-            key = ClientCard.make_client_key(client)
+        for key, card in tuple(self._cards.items()):
+            if key not in visible_keys and not card.isHidden():
+                # Keep the widget and its expanded details, but only visible
+                # cards take layout positions.
+                self.cards_layout.removeWidget(card)
+                card.hide()
+                layout_changed = True
+            if key not in all_by_key:
+                self._cards.pop(key)
+                card.deleteLater()
+
+        for key, client in all_by_key.items():
             card = self._cards.get(key)
             if card is None:
                 card = ClientCard(
@@ -996,28 +993,31 @@ class ClientsTab(QWidget):
                     self._select_client
                 )
                 self._cards[key] = card
-            else:
+            elif card.client != client:
                 card.update_client(client)
             interface_id = str(client.get("interface") or "").strip().casefold()
             card.set_port_action_pending(
                 interface_id in self._pending_port_interfaces
             )
 
-        visible_keys = {
-            ClientCard.make_client_key(client)
-            for client in filtered
-        }
-        for index, client in enumerate(filtered):
-            key = ClientCard.make_client_key(client)
+        for index, key in enumerate(visible_order):
             card = self._cards[key]
-            card.show()
-            self.cards_layout.insertWidget(index, card)
+            item = self.cards_layout.itemAt(index)
+            if item is None or item.widget() is not card:
+                self.cards_layout.insertWidget(index, card)
+                layout_changed = True
+            if card.isHidden():
+                card.show()
 
-        for key, card in self._cards.items():
-            if key not in visible_keys:
-                card.hide()
+        # Cards created under the already-visible container but excluded by
+        # the filter must not float as unmanaged children.
+        for key in all_by_key.keys() - visible_keys:
+            if not self._cards[key].isHidden():
+                self._cards[key].hide()
 
-        self.empty_label.setVisible(not filtered)
+        if self.empty_label.isHidden() != bool(filtered):
+            self.empty_label.setVisible(not filtered)
+            layout_changed = True
 
         filter_id = str(
             self.filter_combo.currentData() or "all"
@@ -1037,8 +1037,9 @@ class ClientsTab(QWidget):
         )
         self._sync_selected_client()
 
-        self.cards_layout.activate()
-        self.cards_container.updateGeometry()
+        if layout_changed:
+            self.cards_layout.activate()
+            self.cards_container.updateGeometry()
 
     def _render_disabled_ports(self) -> None:
         client_controls = {
@@ -1093,8 +1094,11 @@ class ClientsTab(QWidget):
             button.setEnabled(not pending)
             if pending:
                 button.setText(f"Включение {display_name}…")
-            self.disabled_ports_layout.insertWidget(index, button)
-            button.show()
+            item = self.disabled_ports_layout.itemAt(index)
+            if item is None or item.widget() is not button:
+                self.disabled_ports_layout.insertWidget(index, button)
+            if button.isHidden():
+                button.show()
 
         self.disabled_ports_panel.setVisible(bool(disabled))
 

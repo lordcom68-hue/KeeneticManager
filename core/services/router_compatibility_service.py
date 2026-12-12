@@ -14,6 +14,19 @@ from core.services.runtime_paths import router_compatibility_cache_path
 
 NowFunction = Callable[[], datetime]
 
+LEVEL_LABELS = {
+    "full": "Основные возможности определены",
+    "limited": "Ограниченная поддержка",
+    "monitoring": "Только мониторинг",
+}
+EVIDENCE_NOTE = "Оценка по доступным данным, не проверка операций на устройстве."
+EVIDENCE_LABELS = {
+    "inferred": "по версии и компонентам",
+    "read_probe": "проверено чтением",
+    "application": "функция приложения",
+    "not_probed": "чтение ещё не проверено",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class CompatibilityFeature:
@@ -22,6 +35,7 @@ class CompatibilityFeature:
     state: str
     state_label: str
     detail: str = ""
+    evidence: str = "inferred"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -46,6 +60,7 @@ class RouterCompatibilityProfile:
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
+        value["evidence_note"] = EVIDENCE_NOTE
         value["features"] = [feature.to_dict() for feature in self.features]
         return value
 
@@ -66,6 +81,8 @@ class RouterCompatibilityProfile:
         if not isinstance(raw_features, list):
             return None
         try:
+            level = str(value.get("level") or "monitoring")
+            old_schema = int(value.get("schema_version") or 1) < 2
             features = tuple(
                 CompatibilityFeature(
                     key=str(item["key"]),
@@ -73,22 +90,27 @@ class RouterCompatibilityProfile:
                     state=str(item["state"]),
                     state_label=str(item["state_label"]),
                     detail=str(item.get("detail") or ""),
+                    evidence=(
+                        str(item["evidence"])
+                        if item.get("evidence") in EVIDENCE_LABELS
+                        else "application" if item["key"] == "diagnostics"
+                        else "not_probed" if item["state"] == "unknown"
+                        else "inferred"
+                    ),
                 )
                 for item in raw_features
                 if isinstance(item, dict)
             )
             return cls(
-                schema_version=int(value.get("schema_version") or 1),
+                schema_version=2,
                 router_id=(
                     int(value["router_id"])
                     if value.get("router_id") is not None
                     else None
                 ),
-                level=str(value.get("level") or "monitoring"),
-                level_label=str(
-                    value.get("level_label") or "Только мониторинг"
-                ),
-                summary=str(value.get("summary") or ""),
+                level=level,
+                level_label=LEVEL_LABELS.get(level, LEVEL_LABELS["monitoring"]),
+                summary=EVIDENCE_NOTE if old_schema else str(value.get("summary") or ""),
                 model=str(value.get("model") or ""),
                 release=str(value.get("release") or ""),
                 keeneticos_major=int(value.get("keeneticos_major") or 0),
@@ -108,7 +130,7 @@ class RouterCompatibilityProfile:
 class RouterCompatibilityService:
     """Build and persist a safe capability matrix for one router."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
     STATE_LABELS = {
         "supported": "Поддерживается",
         "limited": "Ограниченно",
@@ -116,11 +138,7 @@ class RouterCompatibilityService:
         "unavailable": "Недоступно",
         "unknown": "Определяется",
     }
-    LEVEL_LABELS = {
-        "full": "Полная поддержка",
-        "limited": "Ограниченная поддержка",
-        "monitoring": "Только мониторинг",
-    }
+    LEVEL_LABELS = LEVEL_LABELS
 
     def __init__(
         self,
@@ -152,18 +170,24 @@ class RouterCompatibilityService:
         )
         cached = self.profile
         if cached is not None and cached.signature == fresh.signature:
-            cached_states = {
-                feature.key: feature.state
+            cached_features = {
+                feature.key: feature
                 for feature in cached.features
                 if feature.state != "unknown"
             }
             features = tuple(
-                self._feature(
-                    feature.key,
-                    feature.label,
-                    cached_states.get(feature.key, feature.state),
-                    feature.detail,
+                replace(
+                    feature,
+                    state=cached_features[feature.key].state,
+                    state_label=self.STATE_LABELS[cached_features[feature.key].state],
+                    evidence=cached_features[feature.key].evidence,
+                    detail=cached_features[feature.key].detail,
                 )
+                if feature.key in cached_features
+                and cached_features[feature.key].state in self.STATE_LABELS
+                and (cached_features[feature.key].evidence == "read_probe"
+                     or feature.key == "system_log")
+                else feature
                 for feature in fresh.features
             )
             fresh = replace(
@@ -199,6 +223,7 @@ class RouterCompatibilityService:
                 feature.label,
                 state,
                 detail or feature.detail,
+                evidence="read_probe",
             )
             features.append(replacement)
             changed = replacement != feature
@@ -255,13 +280,13 @@ class RouterCompatibilityService:
         if major <= 0 or major < 4:
             level = "monitoring"
             summary = (
-                "Версия KeeneticOS не входит в проверенный диапазон; "
+                "Для этой версии KeeneticOS выбран консервативный профиль; "
                 "изменяющие команды ограничены фактически доступными функциями."
             )
         elif mode == "mws" or not capabilities.wifi:
             level = "full"
             summary = (
-                "Основные функции мониторинга и управления поддерживаются."
+                "По версии и компонентам доступны кандидаты для мониторинга и управления."
             )
         elif mode == "legacy":
             level = "limited"
@@ -405,6 +430,8 @@ class RouterCompatibilityService:
         label: str,
         state: str,
         detail: str,
+        *,
+        evidence: str | None = None,
     ) -> CompatibilityFeature:
         normalized_state = (
             state if state in cls.STATE_LABELS else "unknown"
@@ -415,4 +442,9 @@ class RouterCompatibilityService:
             state=normalized_state,
             state_label=cls.STATE_LABELS[normalized_state],
             detail=detail,
+            evidence=evidence or (
+                "application" if key == "diagnostics"
+                else "not_probed" if normalized_state == "unknown"
+                else "inferred"
+            ),
         )

@@ -12,7 +12,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
             APP_VERSION,
         )
 
-        self.assertEqual(APP_VERSION, "1.1.0-rc1")
+        self.assertEqual(APP_VERSION, "1.1.0-rc2")
         self.assertEqual(APP_RELEASE_STATUS, "rc")
         self.assertEqual(APP_RELEASE_TRACK, "beta")
         root = Path(__file__).resolve().parents[1]

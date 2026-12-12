@@ -232,7 +232,7 @@ class RouterSelfCheckServiceTests(unittest.TestCase):
 
             self.assertEqual(result.overall_status, "passed")
             self.assertEqual(check.status, "passed")
-            self.assertIn("Основные функции доступны.", check.summary)
+            self.assertIn("В профиле нет явных ограничений основных функций.", check.summary)
             self.assertIn(
                 "Необязательные функции отсутствуют: USB и накопители.",
                 check.summary,
