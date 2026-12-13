@@ -53,6 +53,55 @@ class InternetTabTests(unittest.TestCase):
         finally:
             tab.close()
 
+    def test_pending_priorities_do_not_follow_another_router(self) -> None:
+        tab = InternetTab()
+        self.addCleanup(tab.close)
+        tab.set_router(1)
+        links = [
+            {"interface_id": "ISP", "global_order": 0},
+            {"interface_id": "ISP2", "global_order": 1},
+        ]
+        tab.set_connections(links)
+        sent = []
+        tab.priorities_changed.connect(sent.append)
+        tab.cards["ISP"].priority_menu.actions()[1].trigger()
+
+        tab.set_router(2)
+        second = [
+            {"interface_id": "Office", "global_order": 1},
+            {"interface_id": "Modem", "global_order": 0},
+        ]
+        tab.set_connections(second)
+        self.assertEqual(tab.priorities, {"Office": 1, "Modem": 0})
+        self.assertEqual(tab.cards["Office"].priority_button.text(), "Резервный 1")
+        tab.set_router(1)
+        tab.set_connections(links)
+        self.assertEqual(tab.priorities, {"ISP": 0, "ISP2": 1})
+        self.assertEqual(sent, [{"ISP": 1, "ISP2": 0}])
+
+    def test_unranked_cards_do_not_break_priority_display_or_rollback(self) -> None:
+        tab = InternetTab()
+        self.addCleanup(tab.close)
+        tab.set_router(1)
+        links = [
+            {"interface_id": "ISP", "global_order": 0},
+            {"interface_id": "ISP2", "global_order": 1},
+            {"interface_id": "VPN"},
+        ]
+        tab.set_connections(links)
+        sent = []
+        tab.priorities_changed.connect(sent.append)
+        tab.change_priority("ISP", 1)
+        self.assertEqual(sent, [{"ISP": 1, "ISP2": 0}])
+        self.assertEqual(len(tab.cards["ISP"].priority_menu.actions()), 2)
+        tab.set_connections(links)
+        self.assertFalse(tab.cards["ISP"].priority_button.isEnabled())
+        tab.rollback_priorities()
+        self.assertTrue(tab.cards["ISP"].priority_button.isEnabled())
+        self.assertEqual(tab.cards["ISP"].priority_button.text(), "Основной канал")
+        self.assertFalse(tab.cards["VPN"].priority_button.isEnabled())
+        self.assertTrue(tab.cards["VPN"].priority_button.isHidden())
+
     def test_inactive_vpn_delete_button_is_hidden(self) -> None:
         item = InternetManagementItem(
             {

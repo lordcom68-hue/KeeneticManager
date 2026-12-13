@@ -267,6 +267,34 @@ class RouterConnectionControllerTests(unittest.TestCase):
         self.assertNotIn(1, controller.stopping_monitors)
         self.assertNotIn(1, controller.pending_reconnects)
         self.assertEqual(old_monitor.delete_calls, 1)
+        self.app.processEvents()
+        self.assertEqual(list(controller.monitors), [1])
+        self.assertIsNot(controller.monitors[1], old_monitor)
+        self.assertEqual(controller.monitors[1].start_calls, 1)
+
+    def test_queued_reconnect_never_follows_selection_or_outlives_stop(self) -> None:
+        for event in ("switch", "cancel", "close", "close_before_finish"):
+            with self.subTest(event=event):
+                controller, window, _ = self.make_controller()
+                controller.connect_selected()
+                old_monitor = controller.monitors[1]
+                controller.disconnect_selected()
+                controller.connect_selected()
+                if event == "close_before_finish":
+                    window._shutdown_in_progress = True
+                controller.monitor_finished(1, old_monitor)
+
+                if event == "switch":
+                    window.get_selected_router_id = lambda: 2
+                elif event == "cancel":
+                    controller.disconnect_selected()
+                elif event == "close":
+                    window._shutdown_in_progress = True
+
+                self.app.processEvents()
+                self.assertEqual(window.database.password_reads, 1)
+                self.assertEqual(controller.monitors, {})
+                self.assertEqual(controller.pending_reconnects, set())
 
     def test_late_stopped_signal_cannot_restore_stopping_state(self) -> None:
         controller, _window, calls = self.make_controller()

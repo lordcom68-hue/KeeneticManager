@@ -25,6 +25,7 @@ class RouterAvailabilityPanel(QFrame):
     """A small, always-visible entry point for the selected saved router."""
 
     history_requested = Signal()
+    check_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -42,8 +43,12 @@ class RouterAvailabilityPanel(QFrame):
         self.history_button = QPushButton("История доступности")
         self.history_button.setToolTip("Открыть историю ответов выбранного роутера")
         self.history_button.clicked.connect(self.history_requested.emit)
+        self.check_button = QPushButton("Проверить доступность")
+        self.check_button.setToolTip("Разовая проверка этого роутера без входа, даже на паузе")
+        self.check_button.clicked.connect(self.check_requested.emit)
         layout.addWidget(self.status_label)
         layout.addWidget(self.route_label)
+        layout.addWidget(self.check_button)
         layout.addWidget(self.history_button)
         self.render(None, None, has_target=False)
 
@@ -73,4 +78,5 @@ class RouterAvailabilityPanel(QFrame):
             self.status_label.setText(status)
         if self.route_label.text() != route:
             self.route_label.setText(route)
+        self.check_button.setEnabled(view is not None)
         self.history_button.setEnabled(view is not None)

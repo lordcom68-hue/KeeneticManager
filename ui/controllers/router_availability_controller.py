@@ -6,8 +6,9 @@ from collections import deque
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer, Slot
 
+from core.router_status_worker import ManualRouterCheck
 from core.services.router_availability import (
     AvailabilityObservation,
     AvailabilityRoute,
@@ -17,7 +18,9 @@ from core.services.router_availability import (
 )
 from core.services.router_availability_store import RouterAvailabilityStore
 from core.services.router_endpoint import parse_endpoint
+from core.services.router_probe import RouterProbeResult
 from ui.dialogs.router_availability_history import RouterAvailabilityHistoryDialog
+from ui.dialogs.router_reachability_check import RouterReachabilityCheckDialog
 from ui.widgets.router_availability_panel import RouterAvailabilityPanel
 
 if TYPE_CHECKING:
@@ -28,8 +31,8 @@ _MAX_PENDING = 2_000
 _FLUSH_BATCH = 128
 
 
-class RouterAvailabilityController:
-    """Project the probe feed, persist transitions and open the private history."""
+class RouterAvailabilityController(QObject):
+    """Display background history and keep manual checks separate from it."""
 
     def __init__(
         self,
@@ -39,8 +42,16 @@ class RouterAvailabilityController:
         enabled: bool,
         freshness_seconds: float,
     ) -> None:
+        super().__init__(window)
         self.window = window
         self._store = store
+        self._worker = window.router_status_worker
+        self._check_plan: ManualRouterCheck | None = None
+        self._check_dialog: RouterReachabilityCheckDialog | None = None
+        self._worker.manual_result.connect(self._manual_result)
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.timeout.connect(self._manual_timeout)
         self._tracker = RouterAvailabilityTracker(
             enabled=enabled, freshness_seconds=freshness_seconds
         )
@@ -68,11 +79,14 @@ class RouterAvailabilityController:
     def attach(self, panel: RouterAvailabilityPanel) -> None:
         self._panel = panel
         panel.history_requested.connect(self.open_history)
+        panel.check_requested.connect(self.open_manual_check)
         self.render()
 
     def set_profiles(self, profiles: dict[int, dict]) -> None:
         targets = {rid: probe_target(profile) for rid, profile in profiles.items()}
         unchanged = {rid for rid, target in targets.items() if self._targets.get(rid) == target}
+        if self._check_plan is not None and self._check_plan.router_id not in unchanged:
+            self._close_manual_check()
         addresses = {rid: self._addresses[rid] for rid in unchanged}
         for rid in targets.keys() - unchanged:
             local_ip, keendns, mode = targets[rid]
@@ -97,7 +111,10 @@ class RouterAvailabilityController:
         self.select(self._selected)
 
     def select(self, router_id: int | None) -> None:
-        self._selected = router_id if router_id in self._targets else None
+        selected = router_id if router_id in self._targets else None
+        if selected != self._selected:
+            self._close_manual_check()
+        self._selected = selected
         if self._selected is not None and self._selected not in self._last_route:
             try:
                 self._last_route[self._selected] = self._store.last_route(self._selected)
@@ -211,8 +228,63 @@ class RouterAvailabilityController:
         else:
             self._dialog.set_events(events)
 
+    @Slot()
+    def open_manual_check(self) -> None:
+        rid = self._selected
+        if rid is None or self._closing:
+            return
+        if self._check_dialog is not None:
+            self._check_dialog.raise_()
+            self._check_dialog.activateWindow()
+            return
+        profile = self.window.router_profiles_by_id.get(rid)
+        if profile is None or (plan := self._worker.request_manual_check(rid)) is None:
+            return
+        dialog = RouterReachabilityCheckDialog(str(profile["name"]), plan, self.window)
+        self._check_plan = plan
+        self._check_dialog = dialog
+        dialog.finished.connect(self._manual_closed)
+        dialog.show()
+        if dialog.pending:
+            # The worker has its own per-route deadline; this covers an
+            # unexpectedly stopped worker as well, without claiming offline.
+            self._check_timer.start(round((self._worker.MANUAL_TIMEOUT_SECONDS + 2) * 1000))
+
+    @Slot(object, str, object)
+    def _manual_result(self, token: int, route: str, result: RouterProbeResult) -> None:
+        plan, dialog = self._check_plan, self._check_dialog
+        if plan is None or dialog is None or self._closing or plan.token != token:
+            return
+        dialog.set_result(route, result)
+        if not dialog.pending:
+            self._check_timer.stop()
+            self._worker.cancel_manual_check(token)
+
+    @Slot()
+    def _manual_timeout(self) -> None:
+        if self._check_plan is not None and self._check_dialog is not None:
+            for route in tuple(self._check_dialog.pending):
+                self._manual_result(
+                    self._check_plan.token, route, RouterProbeResult("internal_error")
+                )
+
+    @Slot(int)
+    def _manual_closed(self, _result: int) -> None:
+        self._check_timer.stop()
+        if self._check_plan is not None:
+            self._worker.cancel_manual_check(self._check_plan.token)
+            self._check_plan = None
+        if self._check_dialog is not None:
+            self._check_dialog.deleteLater()
+            self._check_dialog = None
+
+    def _close_manual_check(self) -> None:
+        if self._check_dialog is not None:
+            self._check_dialog.reject()
+
     def stop(self) -> None:
         self._closing = True
+        self._close_manual_check()
         self._display_timer.stop()
         self.flush_pending(drain=True)
         if self._dialog is not None:

@@ -11,7 +11,7 @@ import zipfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QHeaderView  # noqa: E402
+from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox  # noqa: E402
 
 from core.services.journal_event_analyzer import (  # noqa: E402
     JournalEventAnalyzer,
@@ -144,6 +144,101 @@ class JournalTabTests(unittest.TestCase):
 
         self.assertEqual(len(tab.visible_entries), 1)
         self.assertEqual(tab.visible_entries[0]["id"], "recent")
+
+    def test_raw_export_cancellation_writes_nothing(self) -> None:
+        tab = JournalTab()
+        self.addCleanup(tab.close)
+        tab.set_router(12)
+        tab.set_entries(self.entries())
+        for kind, button in (("zip", tab.archive_button), ("csv", tab.export_button)):
+            with (
+                self.subTest(kind=kind),
+                tempfile.TemporaryDirectory() as directory,
+                patch(
+                    "ui.widgets.journal_tab.ask_yes_no",
+                    return_value=QMessageBox.StandardButton.No,
+                ) as confirm,
+                patch(
+                    "ui.widgets.journal_tab.QFileDialog.getSaveFileName",
+                    return_value=(str(Path(directory) / f"journal.{kind}"), ""),
+                ) as choose,
+            ):
+                button.click()
+                confirm.assert_called_once()
+                prompt = confirm.call_args.args[2]
+                self.assertIn("без обезличивания", prompt)
+                self.assertIn("Включить режим разработчика", prompt)
+                self.assertIn("Создать диагностический архив", prompt)
+                if kind == "zip":
+                    self.assertIn("поиск", prompt)
+                choose.assert_not_called()
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_raw_export_honors_latest_filter_and_preserves_original_fields(self) -> None:
+        tab = JournalTab()
+        self.addCleanup(tab.close)
+        tab.set_router(12)
+        for kind, button in (("zip", tab.archive_button), ("csv", tab.export_button)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                tab.search_input.clear()
+                tab.set_entries([
+                    {"id": str(i), "message": f"Device {i} online", "source": "ndm"}
+                    for i in range(180)
+                ])
+                for _ in range(4):
+                    self.app.processEvents()
+                tab.search_input.setText("Device 157 online")
+                path = Path(directory) / f"journal.{kind}"
+                with (
+                    patch(
+                        "ui.widgets.journal_tab.ask_yes_no",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ),
+                    patch(
+                        "ui.widgets.journal_tab.QFileDialog.getSaveFileName",
+                        return_value=(str(path), ""),
+                    ),
+                ):
+                    button.click()
+                if kind == "zip":
+                    with zipfile.ZipFile(path) as archive:
+                        records = json.loads(archive.read("journal.json"))
+                        self.assertEqual(len(records), 1)
+                        self.assertEqual(records[0]["message"], "Device 157 online")
+                        summary = json.loads(archive.read("summary.json"))
+                        self.assertEqual(summary["filters"]["search"], "Device 157 online")
+                else:
+                    csv_text = path.read_text(encoding="utf-8-sig")
+                    self.assertIn("Device 157 online", csv_text)
+                    self.assertNotIn("Device 156 online", csv_text)
+
+    def test_export_cancels_if_filter_changes_inside_file_dialog(self) -> None:
+        tab = JournalTab()
+        self.addCleanup(tab.close)
+        tab.set_router(12)
+        tab.set_entries([
+            {"message": f"Device {i} online", "source": "ndm"}
+            for i in range(180)
+        ])
+        messages = []
+        tab.message_requested.connect(messages.append)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "journal.zip"
+
+            def choose(*_args):
+                tab.search_input.setText("Device 50 online")
+                return str(path), ""
+
+            with (
+                patch(
+                    "ui.widgets.journal_tab.ask_yes_no",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ),
+                patch("ui.widgets.journal_tab.QFileDialog.getSaveFileName", side_effect=choose),
+            ):
+                tab.export_diagnostic_archive()
+            self.assertFalse(path.exists())
+            self.assertIn("повторите экспорт", messages[-1])
 
     def test_diagnostic_archive_contains_only_visible_explained_entries(self) -> None:
         tab = JournalTab()

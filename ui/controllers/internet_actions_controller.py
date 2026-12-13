@@ -7,6 +7,8 @@ from PySide6.QtWidgets import QDialog, QMessageBox
 from ui.dialogs.wired_ipoe_dialog import (
     CableInternetCreationDialog,
     CableProtocolChangeDialog,
+    cable_port_identity,
+    cable_port_link,
 )
 from ui.dialogs.wireless_isp_dialog import WirelessIspCreationDialog
 
@@ -284,6 +286,7 @@ class InternetActionsController:
         try:
             dialog_result = dialog.exec()
         finally:
+            dialog.stop_port_refresh()
             self.active_cable_dialogs.pop(
                 router_id,
                 None,
@@ -298,11 +301,12 @@ class InternetActionsController:
             return
 
         port = settings.get("port")
-        port_label = (
-            str(port.get("port_label") or "?")
-            if isinstance(port, dict)
-            else "?"
-        )
+        if not isinstance(port, dict) or not self._confirmed_cable_port_is_current(
+            router_id, monitor, port,
+        ):
+            self._show_stale_cable_port_warning()
+            return
+        port_label = str(port.get("port_label") or "?")
         description = str(
             settings.get("description")
             or "Кабельный Интернет"
@@ -375,11 +379,7 @@ class InternetActionsController:
                 "в диагностике."
             )
 
-        port_link = (
-            str(port.get("link") or "unknown").strip().lower()
-            if isinstance(port, dict)
-            else "unknown"
-        )
+        port_link = cable_port_link(port)
 
         if port_link == "up":
             info_lines.append(
@@ -434,10 +434,47 @@ class InternetActionsController:
         if confirmation.exec() != QMessageBox.StandardButton.Yes:
             return
 
+        if not self._confirmed_cable_port_is_current(router_id, monitor, port):
+            self._show_stale_cable_port_warning()
+            return
+
         self.internet_tab.create_connection_button.setEnabled(False)
         monitor.request_create_cable_internet(settings)
         self.statusBar().showMessage(
             f"Создание {protocol_title} на порту {port_label}..."
+        )
+
+    def _confirmed_cable_port_is_current(
+        self, router_id: int, monitor: object, port: dict,
+    ) -> bool:
+        if (
+            self.get_selected_router_id() != router_id
+            or self.router_monitors.get(router_id) is not monitor
+        ):
+            return False
+        latest = self.connection_results.get(router_id)
+        if latest is None or self.last_monitor_results.get(router_id) is not latest:
+            return False
+        key = cable_port_identity(port)
+        if key is None:
+            return False
+        ports = self.cable_creation_options_from_result(latest).get("ports")
+        if not isinstance(ports, list):
+            return False
+        return any(
+            isinstance(candidate, dict)
+            and cable_port_identity(candidate) == key
+            and cable_port_link(candidate) == cable_port_link(port)
+            and str(candidate.get("port_label") or "") == str(port.get("port_label") or "")
+            for candidate in ports
+        )
+
+    def _show_stale_cable_port_warning(self) -> None:
+        QMessageBox.warning(
+            self._window,
+            "Подключение не создано",
+            "Состояние порта или соединение с роутером изменилось. "
+            "Откройте мастер заново и проверьте выбранный порт.",
         )
 
     def change_cable_connection_protocol(

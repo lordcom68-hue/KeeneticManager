@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 
 from core.app_version import APP_VERSION
 from core.services.diagnostics_service import DiagnosticsService
-from core.services.firmware_catalog_service import FirmwareCatalogService
+from core.services.firmware_catalog_service import FirmwareCatalogReadError, FirmwareCatalogService
 from core.services.runtime_paths import (
     DIAGNOSTICS_EXPORT_DIR,
 )
@@ -268,14 +268,16 @@ class RouterDiagnosticsController:
 
     def firmware_inspection_completed(self, result: object) -> None:
         window = self.window
-        saved = self.firmware_catalog.upsert_inspection(result)
-        window.diagnostic_status_label.setText(
-            (
+        try:
+            saved = self.firmware_catalog.upsert_inspection(result)
+        except FirmwareCatalogReadError as error:
+            window.diagnostic_status_label.setText(error.recovery_message)
+        else:
+            window.diagnostic_status_label.setText(
                 "Анализ завершён, запись добавлена в каталог."
                 if saved is not None
                 else "Анализ завершён, но каталог сохранить не удалось."
             )
-        )
         if window._shutdown_in_progress:
             return
         dialog = FirmwareInspectionDialog(result, window)
@@ -283,15 +285,17 @@ class RouterDiagnosticsController:
 
     def firmware_comparison_completed(self, result: object) -> None:
         window = self.window
-        first_saved = self.firmware_catalog.upsert_inspection(result.first)
-        second_saved = self.firmware_catalog.upsert_inspection(result.second)
-        window.diagnostic_status_label.setText(
-            (
+        try:
+            first_saved = self.firmware_catalog.upsert_inspection(result.first)
+            second_saved = self.firmware_catalog.upsert_inspection(result.second)
+        except FirmwareCatalogReadError as error:
+            window.diagnostic_status_label.setText(error.recovery_message)
+        else:
+            window.diagnostic_status_label.setText(
                 "Сравнение завершено, обе записи добавлены в каталог."
                 if first_saved is not None and second_saved is not None
                 else "Сравнение завершено, но каталог сохранён не полностью."
             )
-        )
         if window._shutdown_in_progress:
             return
         dialog = FirmwareComparisonDialog(result, window)
@@ -299,14 +303,16 @@ class RouterDiagnosticsController:
 
     def firmware_router_check_completed(self, result: object) -> None:
         window = self.window
-        saved = self.firmware_catalog.record_router_check(result)
-        window.diagnostic_status_label.setText(
-            (
+        try:
+            saved = self.firmware_catalog.record_router_check(result)
+        except FirmwareCatalogReadError as error:
+            window.diagnostic_status_label.setText(error.recovery_message)
+        else:
+            window.diagnostic_status_label.setText(
                 "Проверка завершена, вердикт сохранён в каталоге."
                 if saved is not None
                 else "Проверка завершена, но каталог сохранить не удалось."
             )
-        )
         if window._shutdown_in_progress:
             return
         dialog = FirmwareRouterCheckDialog(result, window)

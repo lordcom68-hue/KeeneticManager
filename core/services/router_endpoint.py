@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlsplit
 
 
@@ -26,6 +27,18 @@ class RouterEndpoint:
     @property
     def url(self) -> str:
         return f"{self.scheme}://{self.authority}"
+
+
+RouterRoute = Literal["local", "keendns"]
+RouteSkip = Literal["disabled", "not_configured", "invalid_address"]
+
+
+@dataclass(frozen=True, slots=True)
+class RouterProbeRoute:
+    route: RouterRoute
+    endpoint: RouterEndpoint | None
+    skipped: RouteSkip | None = None
+
 
 
 def parse_endpoint(value: object, *, remote: bool) -> RouterEndpoint | None:
@@ -83,15 +96,25 @@ def parse_endpoint(value: object, *, remote: bool) -> RouterEndpoint | None:
         return None
 
 
-def router_endpoints(router: dict) -> tuple[RouterEndpoint, ...]:
+def router_probe_routes(router: dict) -> tuple[RouterProbeRoute, ...]:
     mode = str(router.get("connection_mode") or "auto").lower()
-    endpoints = []
-    for field, kind in (("local_ip", "local"), ("keendns", "keendns")):
-        if mode in ("auto", kind):
-            endpoint = parse_endpoint(router.get(field), remote=kind == "keendns")
-            if endpoint is not None:
-                endpoints.append(endpoint)
-    return tuple(endpoints)
+    choices: tuple[tuple[str, RouterRoute], ...] = (("local_ip", "local"), ("keendns", "keendns"))
+    routes = []
+    for field, kind in choices:
+        raw = router.get(field)
+        if mode not in ("auto", kind):
+            routes.append(RouterProbeRoute(kind, None, "disabled"))
+        elif not str(raw or "").strip():
+            routes.append(RouterProbeRoute(kind, None, "not_configured"))
+        elif endpoint := parse_endpoint(raw, remote=kind == "keendns"):
+            routes.append(RouterProbeRoute(kind, endpoint))
+        else:
+            routes.append(RouterProbeRoute(kind, None, "invalid_address"))
+    return tuple(routes)
+
+
+def router_endpoints(router: dict) -> tuple[RouterEndpoint, ...]:
+    return tuple(item.endpoint for item in router_probe_routes(router) if item.endpoint is not None)
 
 
 def is_keenetic_version(data: object) -> bool:

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from core.services.rescue_mode_service import (
     MIXED_MODE,
+    MODE_TITLES,
     RESCUED_MODE,
     RESCUER_MODE,
     RescueModeContext,
@@ -66,7 +67,7 @@ class RescueModeSwitch(QFrame):
         self.rescuer_button.setObjectName("rescuerModeButton")
         self.rescuer_button.setProperty("modeActive", False)
         self.rescuer_button.setAccessibleName(
-            "Включить режим Спасатель"
+            "Открыть предпросмотр режима Спасатель"
         )
         self.rescuer_button.clicked.connect(
             lambda _checked=False: self.mode_requested.emit(
@@ -78,7 +79,7 @@ class RescueModeSwitch(QFrame):
         self.rescued_button.setObjectName("rescuedModeButton")
         self.rescued_button.setProperty("modeActive", False)
         self.rescued_button.setAccessibleName(
-            "Включить режим Спасаемый"
+            "Открыть предпросмотр режима Спасаемый"
         )
         self.rescued_button.clicked.connect(
             lambda _checked=False: self.mode_requested.emit(
@@ -90,7 +91,7 @@ class RescueModeSwitch(QFrame):
         self.mixed_button.setObjectName("mixedModeButton")
         self.mixed_button.setProperty("modeActive", False)
         self.mixed_button.setAccessibleName(
-            "Включить смешанный режим"
+            "Открыть предпросмотр смешанного режима"
         )
         self.mixed_button.clicked.connect(
             lambda _checked=False: self.mode_requested.emit(
@@ -237,15 +238,15 @@ class RescueModeSwitch(QFrame):
             )
         self.setToolTip(context.message + targets)
         self.rescuer_button.setToolTip(
-            "Выключить Wireless ISP и включить раздачу Wi-Fi."
+            "Предпросмотр: выключить Wireless ISP и включить раздачу Wi-Fi."
             + targets
         )
         self.rescued_button.setToolTip(
-            "Включить Wireless ISP и выключить раздачу Wi-Fi."
+            "Предпросмотр: включить Wireless ISP и выключить раздачу Wi-Fi."
             + targets
         )
         self.mixed_button.setToolTip(
-            "Включить Wireless ISP и раздачу Wi-Fi одновременно."
+            "Предпросмотр: включить Wireless ISP и раздачу Wi-Fi одновременно."
             + targets
         )
 
@@ -255,11 +256,7 @@ class RescueModeSwitch(QFrame):
         self.rescuer_button.setEnabled(False)
         self.rescued_button.setEnabled(False)
         self.mixed_button.setEnabled(False)
-        title = {
-            RESCUER_MODE: "Спасатель",
-            RESCUED_MODE: "Спасаемый",
-            MIXED_MODE: "Смешанный",
-        }.get(mode, "режим")
+        title = MODE_TITLES.get(mode, "режим")
         phase = "Подтверждение" if confirming else "Включение"
         self.status_label.setText(f"● {phase}: {title}")
         self.status_label.setProperty("modeState", "busy")

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from core.services.router_endpoint import parse_endpoint
@@ -9,6 +9,27 @@ from core.services.router_endpoint import parse_endpoint
 RESCUER_MODE = "rescuer"
 RESCUED_MODE = "rescued"
 MIXED_MODE = "mixed"
+MODE_TITLES = {
+    RESCUER_MODE: "Спасатель",
+    RESCUED_MODE: "Спасаемый",
+    MIXED_MODE: "Смешанный",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class RescueModeOperation:
+    kind: str
+    # Keep the full existing reference for execution, but do not compare
+    # unrelated snapshot data such as client lists and runtime counters.
+    target: str | dict[str, Any] = field(repr=False, compare=False)
+    title: str
+    original_enabled: bool | None
+    desired_enabled: bool
+    reference_id: str
+    interfaces: tuple[str, ...] = ()
+    bands: tuple[str, ...] = ()
+    ssid: str = ""
+    legacy_managed: bool = False
 
 
 @dataclass
@@ -65,7 +86,7 @@ class RescueModeService:
     возвращаются в исходное состояние.
     """
 
-    VALID_MODES = {RESCUER_MODE, RESCUED_MODE, MIXED_MODE}
+    VALID_MODES = frozenset(MODE_TITLES)
 
     @classmethod
     def with_confirmed_mode(
@@ -78,14 +99,7 @@ class RescueModeService:
         if normalized_mode not in cls.VALID_MODES:
             return context
 
-        wisp_enabled = normalized_mode in {
-            RESCUED_MODE,
-            MIXED_MODE,
-        }
-        wifi_enabled = normalized_mode in {
-            RESCUER_MODE,
-            MIXED_MODE,
-        }
+        wisp_enabled, wifi_enabled = cls._desired_states(normalized_mode)
         wisp_connections = [
             {**item, "enabled": wisp_enabled}
             for item in context.wisp_connections
@@ -100,26 +114,31 @@ class RescueModeService:
         self.client = client
 
     @staticmethod
-    def _truthy(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            return value != 0
-        return str(value or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-            "up",
-            "enabled",
-        }
+    def _desired_states(mode: str) -> tuple[bool, bool]:
+        return mode in {RESCUED_MODE, MIXED_MODE}, mode in {RESCUER_MODE, MIXED_MODE}
+
+    @staticmethod
+    def _enabled_state(item: dict[str, Any]) -> bool | None:
+        for key in ("enabled", "up"):
+            value = item.get(key)
+            if value is None:
+                continue
+            if isinstance(value, (bool, int, float)):
+                return bool(value)
+            state = str(value).strip().lower()
+            if state in {"1", "true", "yes", "on", "up", "enabled"}:
+                return True
+            if state in {"0", "false", "no", "off", "down", "disabled"}:
+                return False
+            return None
+        return None
 
     @classmethod
-    def _item_enabled(cls, item: dict[str, Any]) -> bool:
-        for key in ("enabled", "up"):
-            if key in item and item.get(key) is not None:
-                return cls._truthy(item.get(key))
-        return False
+    def has_unknown_state(cls, context: RescueModeContext) -> bool:
+        return any(
+            cls._enabled_state(item) is None
+            for item in (*context.wisp_connections, *context.wifi_networks)
+        )
 
     @staticmethod
     def _is_wisp(connection: dict[str, Any]) -> bool:
@@ -213,8 +232,8 @@ class RescueModeService:
                 wifi_networks=[],
             )
 
-        wisp_enabled = [cls._item_enabled(item) for item in wisp]
-        wifi_enabled = [cls._item_enabled(item) for item in wifi]
+        wisp_enabled = [cls._enabled_state(item) for item in wisp]
+        wifi_enabled = [cls._enabled_state(item) for item in wifi]
         any_wisp = any(wisp_enabled)
         any_wifi = any(wifi_enabled)
 
@@ -239,6 +258,61 @@ class RescueModeService:
             wifi_networks=wifi,
         )
 
+    @classmethod
+    def plan(
+        cls,
+        mode: str,
+        context: RescueModeContext,
+    ) -> tuple[RescueModeOperation, ...]:
+        """Pure, ordered operations for both the preview and execution."""
+        if not context.available or mode not in cls.VALID_MODES:
+            return ()
+        desired_wisp, desired_wifi = cls._desired_states(mode)
+        wisp_operations = []
+        wifi_operations = []
+        for item in context.wisp_connections:
+            original = cls._enabled_state(item)
+            if bool(original) == desired_wisp:
+                continue
+            interface_id = str(item.get("interface_id") or "").strip()
+            wisp_operations.append(RescueModeOperation(
+                "wisp",
+                interface_id,
+                str(item.get("name") or item.get("description") or interface_id),
+                original,
+                desired_wisp,
+                interface_id,
+            ))
+
+        for item in context.wifi_networks:
+            original = cls._enabled_state(item)
+            if bool(original) == desired_wifi:
+                continue
+            profile_id = str(item.get("mws_profile_id") or item.get("profile_id") or "").strip()
+            interfaces = item.get("interfaces")
+            if not isinstance(interfaces, list):
+                interfaces = str(item.get("interface_id") or "").split(",")
+            bands = item.get("bands")
+            wifi_operations.append(RescueModeOperation(
+                "wifi",
+                dict(item),
+                str(item.get("name") or item.get("ssid") or item.get("mws_profile_id") or "Wi-Fi"),
+                original,
+                desired_wifi,
+                profile_id,
+                tuple(dict.fromkeys(filter(None, (str(value or "").strip() for value in interfaces)))),
+                tuple(sorted(filter(None, (str(value or "").strip() for value in bands))))
+                if isinstance(bands, (list, tuple, set)) else (),
+                str(item.get("ssid") or ""),
+                bool(item.get("legacy_managed")),
+            ))
+
+        # Bring up the replacement path before disabling the current one,
+        # preserving the rescue workflow's existing operation order.
+        if mode == RESCUER_MODE:
+            return (*wifi_operations, *wisp_operations)
+        return (*wisp_operations, *wifi_operations)
+
     def apply(
         self,
         mode: str,
@@ -257,7 +331,7 @@ class RescueModeService:
                 requested_mode=requested_mode,
                 context=None,
                 success=False,
-                operations=[],
+                operations=(),
                 completed=[],
                 extra_details=details,
             )
@@ -278,95 +352,28 @@ class RescueModeService:
                 requested_mode=requested_mode,
                 context=context,
                 success=False,
-                operations=[],
+                operations=(),
                 completed=[],
                 extra_details=details,
             )
             return False, context.message, details
 
-        # Make the replacement path available before disabling the current
-        # one. This is especially important over KeenDNS: disabling WISP
-        # first can terminate the same connection that must enable Wi-Fi.
-        # Completed steps are still rolled back in reverse order.
-        desired_wisp = requested_mode in {
-            RESCUED_MODE,
-            MIXED_MODE,
-        }
-        desired_wifi = requested_mode in {
-            RESCUER_MODE,
-            MIXED_MODE,
-        }
-        wisp_operations: list[
-            tuple[str, object, str, bool, bool]
-        ] = []
-        wifi_operations: list[
-            tuple[str, object, str, bool, bool]
-        ] = []
-
-        for item in context.wisp_connections:
-            original = self._item_enabled(item)
-            if original == desired_wisp:
-                continue
-            interface_id = str(
-                item.get("interface_id") or ""
-            ).strip()
-            wisp_operations.append(
-                (
-                    "wisp",
-                    interface_id,
-                    str(
-                        item.get("name")
-                        or item.get("description")
-                        or interface_id
-                    ),
-                    original,
-                    desired_wisp,
-                )
-            )
-
-        for item in context.wifi_networks:
-            original = self._item_enabled(item)
-            if original == desired_wifi:
-                continue
-            wifi_operations.append(
-                (
-                    "wifi",
-                    dict(item),
-                    str(
-                        item.get("name")
-                        or item.get("ssid")
-                        or item.get("mws_profile_id")
-                        or "Wi-Fi"
-                    ),
-                    original,
-                    desired_wifi,
-                )
-            )
-
-        operations = (
-            wifi_operations + wisp_operations
-            if requested_mode == RESCUER_MODE
-            else wisp_operations + wifi_operations
-        )
-
-        changed: list[tuple[str, object, str, bool, bool]] = []
-        confirmed_after_error: list[
-            tuple[str, object, str, bool, bool]
-        ] = []
+        operations = self.plan(requested_mode, context)
+        changed: list[RescueModeOperation] = []
+        confirmed_after_error: list[RescueModeOperation] = []
         handoff_pending = False
         handoff_connection_mode = ""
         for operation_index, operation in enumerate(operations):
-            kind, target, title, original, desired = operation
+            kind, target, title, desired = (
+                operation.kind, operation.target, operation.title, operation.desired_enabled
+            )
             expected_handoff_mode = ""
             if operation_index == len(operations) - 1:
-                expected_handoff_mode = self._expected_handoff_mode(
-                    kind,
-                    desired,
+                expected_handoff_mode = self.planned_handoff(
+                    operations,
+                    connection_type=getattr(self.client, "connection_type", ""),
+                    router_profile=router_profile,
                 )
-                if expected_handoff_mode and router_profile is not None:
-                    expected_handoff_mode = self._configured_handoff_mode(
-                        router_profile, expected_handoff_mode
-                    )
             success, message, recovered, pending = self._set_state_confirmed(
                 kind,
                 target,
@@ -426,11 +433,7 @@ class RescueModeService:
                 result_details,
             )
 
-        title = {
-            RESCUER_MODE: "Спасатель",
-            RESCUED_MODE: "Спасаемый",
-            MIXED_MODE: "Смешанный",
-        }[requested_mode]
+        title = MODE_TITLES[requested_mode]
         if not operations:
             message = f"Режим «{title}» уже включён."
         elif requested_mode == RESCUER_MODE:
@@ -487,9 +490,9 @@ class RescueModeService:
 
     @staticmethod
     def _operation_diagnostic(
-        operation: tuple[str, object, str, bool, bool],
+        operation: RescueModeOperation,
     ) -> dict[str, Any]:
-        kind, target, title, original, desired = operation
+        kind, target, title = operation.kind, operation.target, operation.title
         if kind == "wisp":
             target_id = str(target)
             interfaces: list[str] = []
@@ -510,8 +513,8 @@ class RescueModeService:
             "kind": kind,
             "target": target_id,
             "title": str(title),
-            "original_enabled": bool(original),
-            "requested_enabled": bool(desired),
+            "original_enabled": bool(operation.original_enabled),
+            "requested_enabled": operation.desired_enabled,
         }
         if interfaces:
             details["interfaces"] = interfaces
@@ -524,8 +527,8 @@ class RescueModeService:
         requested_mode: str,
         context: RescueModeContext | None,
         success: bool,
-        operations: list[tuple[str, object, str, bool, bool]],
-        completed: list[tuple[str, object, str, bool, bool]],
+        operations: tuple[RescueModeOperation, ...],
+        completed: list[RescueModeOperation],
         extra_details: dict[str, Any] | None = None,
     ) -> None:
         diagnostics = getattr(self.client, "diagnostics", None)
@@ -653,23 +656,29 @@ class RescueModeService:
         )
         return False, str(message) + verification_suffix, False, False
 
-    def _expected_handoff_mode(
-        self,
-        kind: str,
-        enabled: bool,
+    @classmethod
+    def planned_handoff(
+        cls,
+        operations: tuple[RescueModeOperation, ...],
+        *,
+        connection_type: object,
+        router_profile: dict[str, Any] | None,
     ) -> str:
-        """Return the alternate management path lost by this operation."""
-        if enabled:
+        """Predict the existing final-step reconnect policy, not reachability."""
+        if not operations or operations[-1].desired_enabled:
             return ""
-
-        connection_type = str(
-            getattr(self.client, "connection_type", "") or ""
-        ).strip().lower()
-        if kind == "wifi" and "keendns" not in connection_type:
-            return "keendns"
-        if kind == "wisp" and "keendns" in connection_type:
-            return "local"
-        return ""
+        kind = operations[-1].kind
+        remote = "keendns" in str(connection_type or "").strip().lower()
+        if kind == "wifi" and not remote:
+            preferred = "keendns"
+        elif kind == "wisp" and remote:
+            preferred = "local"
+        else:
+            return ""
+        return (
+            preferred if router_profile is None
+            else cls._configured_handoff_mode(router_profile, preferred)
+        )
 
     @staticmethod
     def _configured_handoff_mode(router: dict[str, Any], preferred: str) -> str:
@@ -747,17 +756,15 @@ class RescueModeService:
 
     def _rollback(
         self,
-        operations: list[tuple[str, object, str, bool, bool]],
+        operations: list[RescueModeOperation],
     ) -> list[str]:
         failures: list[str] = []
-        for kind, target, title, original, _desired in reversed(
-            operations
-        ):
+        for operation in reversed(operations):
             success, message, _recovered, _pending = self._set_state_confirmed(
-                kind,
-                target,
-                original,
+                operation.kind,
+                operation.target,
+                bool(operation.original_enabled),
             )
             if not success:
-                failures.append(f"{title}: {message}")
+                failures.append(f"{operation.title}: {message}")
         return failures

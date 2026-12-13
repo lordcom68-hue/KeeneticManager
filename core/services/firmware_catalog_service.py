@@ -17,6 +17,17 @@ from core.services.runtime_paths import firmware_catalog_path
 NowFunction = Callable[[], datetime]
 
 
+class FirmwareCatalogReadError(RuntimeError):
+    """The existing catalog could not be read and must not be overwritten."""
+
+    @property
+    def recovery_message(self) -> str:
+        return (
+            f"{self} Файл не изменён. Восстановите его из копии или переместите "
+            "в другую папку, не удаляя. Затем обновите список в каталоге."
+        )
+
+
 @dataclass(frozen=True)
 class FirmwareRouterCheckSummary:
     checked_at: str
@@ -279,6 +290,11 @@ class FirmwareCatalogService:
         records: list[FirmwareCatalogRecord] | None = None,
     ) -> bool:
         target = Path(destination)
+        try:
+            if target.resolve() == self.path.resolve():
+                return False  # A portable export is not the local working catalog.
+        except (OSError, RuntimeError):
+            return False
         temporary = target.with_suffix(target.suffix + ".tmp")
         try:
             encoded = json.dumps(
@@ -291,6 +307,8 @@ class FirmwareCatalogService:
             temporary.write_text(encoded + "\n", encoding="utf-8")
             temporary.replace(target)
             return True
+        except FirmwareCatalogReadError:
+            return False
         except (OSError, TypeError, ValueError):
             temporary.unlink(missing_ok=True)
             return False
@@ -377,7 +395,10 @@ class FirmwareCatalogService:
         overflow = max(0, len(raw_records) - self.MAX_RECORDS)
 
         with self._lock:
-            existing = self._load_unlocked()
+            try:
+                existing = self._load_unlocked()
+            except FirmwareCatalogReadError as error:
+                return FirmwareCatalogImportResult(0, 0, 0, (error.recovery_message,))
             by_hash = {record.sha256.upper(): record for record in existing}
             imported = 0
             updated = 0
@@ -425,7 +446,12 @@ class FirmwareCatalogService:
         )
 
     def diagnostic_summary(self) -> dict[str, Any]:
-        records = self.list_records(refresh_file_state=False)
+        read_error = ""
+        try:
+            records = self.list_records(refresh_file_state=False)
+        except FirmwareCatalogReadError as error:
+            records = []
+            read_error = str(error)
         summaries: list[dict[str, Any]] = []
         for record in records:
             inspection = record.inspection
@@ -471,6 +497,7 @@ class FirmwareCatalogService:
                 "contains_router_names": False,
             },
             "records": summaries,
+            **({"read_error": read_error} if read_error else {}),
         }
 
     def _merge_inspection(
@@ -548,17 +575,29 @@ class FirmwareCatalogService:
         return normalized.rsplit("/", 1)[-1]
 
     def _load_unlocked(self) -> list[FirmwareCatalogRecord]:
-        if not self.path.is_file():
-            return []
+        # An unreadable catalog is not an empty catalog: successful callers
+        # can immediately replace it, so only a missing file is an empty start.
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
             return []
-        if not isinstance(payload, dict):
-            return []
-        raw_records = payload.get("records")
+        except UnicodeDecodeError as error:
+            raise FirmwareCatalogReadError(
+                "Не удалось прочитать каталог прошивок: файл не в кодировке UTF-8."
+            ) from error
+        except (ValueError, RecursionError) as error:
+            raise FirmwareCatalogReadError(
+                "Не удалось прочитать каталог прошивок: файл содержит повреждённый JSON."
+            ) from error
+        except OSError as error:
+            raise FirmwareCatalogReadError(
+                "Не удалось прочитать файл каталога прошивок."
+            ) from error
+        raw_records = payload.get("records") if isinstance(payload, dict) else None
         if not isinstance(raw_records, list):
-            return []
+            raise FirmwareCatalogReadError(
+                "Не удалось прочитать каталог прошивок: отсутствует список записей."
+            )
         result: list[FirmwareCatalogRecord] = []
         seen: set[str] = set()
         for value in raw_records:

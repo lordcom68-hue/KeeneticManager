@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from core.topology_engine import TopologyResult
@@ -48,3 +48,6 @@ class ConnectionResult:
     transient_failure_suppressed: bool = False
     last_result_message: str = ""
     failure_kind: str = ""
+
+    # Assigned by the worker after authentication; never a credential.
+    action_session_generation: int | None = field(default=None, repr=False, compare=False)

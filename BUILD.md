@@ -60,7 +60,7 @@ python3 -m pip install --platform win_amd64 --python-version 3.14 \
   --only-binary=:all: --no-deps --target ./windows-wheels -r /tmp/km-runtime.txt
 python3 tools/build_windows_cross.py \
   --python-embed ./python-3.14.11-embed-amd64.zip \
-  --wheel-tree ./windows-wheels --output ./dist-cross-1.1.0-rc3
+  --wheel-tree ./windows-wheels --output ./dist-cross-1.1.0-rc4
 ```
 
 Сценарий собирает нативный Windows-лаунчер, проверяет архитектуру и зависимости

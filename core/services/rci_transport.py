@@ -77,6 +77,7 @@ class RciTransport:
         self._last_recorded_state = "idle"
         self._unsupported_optional_endpoints: set[str] = set()
         self._write_replay_barriers = 0
+        self._reading_snapshot = False
 
     @property
     def history_path(self) -> Path:
@@ -398,6 +399,13 @@ class RciTransport:
                 error=error,
                 message="Повторная авторизация не выполнена.",
             )
+            if self._reading_snapshot and isinstance(
+                error, (KeeneticAuthenticationError, KeeneticConnectionError)
+            ):
+                # An expired session followed by a gateway outage is a
+                # connection failure, not proof that the password was rejected.
+                self.close(clear_target=False)
+                raise
             return False
 
         old_session = self.session
@@ -493,6 +501,16 @@ class RciTransport:
             )
 
         return {}
+
+    @contextmanager
+    def snapshot_reads(self) -> Iterator[None]:
+        """Optional data may be missing, but a live session is mandatory."""
+        previous = self._reading_snapshot
+        self._reading_snapshot = True
+        try:
+            yield
+        finally:
+            self._reading_snapshot = previous
 
     @contextmanager
     def without_automatic_write_replay(self) -> Iterator[None]:
@@ -680,7 +698,7 @@ class RciTransport:
                 # A later queued operation must not reuse its session identity.
                 if self.session is current_session:
                     self.close(clear_target=False)
-                if required:
+                if required or self._reading_snapshot:
                     raise KeeneticAuthenticationError(
                         "Сессия авторизации завершена."
                     )

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from core.connection_worker import RouterMonitor
 from core.debug_log import write_priority_debug
 from core.services.runtime_paths import (
     LOGS_DIR,
@@ -503,17 +504,36 @@ class RouterInterfaceActionsController:
         router_id = window.get_selected_router_id()
 
         if router_id is None:
+            self._finish_interface_reconnect(None, interface_id)
             return
 
         monitor = window.router_monitors.get(router_id)
+        tab = getattr(window, "internet_tab", None)
+        token_for = getattr(tab, "interface_reconnect_token", None)
+        token = token_for(interface_id, router_id) if callable(token_for) else None
 
         if monitor is None:
+            self._finish_interface_reconnect(router_id, interface_id, token=token)
             QMessageBox.warning(
                 window,
                 "Роутер не подключён",
                 "Сначала подключитесь к роутеру.",
             )
             return
+
+        result = getattr(window, "connection_results", {}).get(router_id)
+        generation = getattr(result, "action_session_generation", None)
+        if generation is None and isinstance(monitor, RouterMonitor):
+            # Some read-only snapshots arrive without the generation marker.
+            # Capture the confirmed session before showing the modal dialog.
+            generation = monitor.current_action_session_generation()
+            if generation is None:
+                self._finish_interface_reconnect(router_id, interface_id, token=token)
+                window.statusBar().showMessage(
+                    "Нет подтверждённой сессии роутера. Обновите данные и попробуйте снова.",
+                    5000,
+                )
+                return
 
         message_box = QMessageBox(window)
         message_box.setWindowTitle("Переподключить подключение")
@@ -541,19 +561,51 @@ class RouterInterfaceActionsController:
 
         answer = message_box.exec()
 
-        if answer != QMessageBox.StandardButton.Yes:
-            if hasattr(
-                window,
-                "internet_tab",
-            ):
-                window.internet_tab.finish_interface_reconnect(interface_id)
+        if token is not None and token_for(interface_id, router_id) is not token:
+            return  # The original operation was cancelled while the dialog was open.
 
-            monitor.request_refresh()
+        same_target = (
+            window.get_selected_router_id() == router_id
+            and window.router_monitors.get(router_id) is monitor
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._finish_interface_reconnect(router_id, interface_id, token=token)
+            if same_target:
+                monitor.request_refresh()
             return
 
-        monitor.request_interface_reconnect(interface_id)
+        if not same_target:
+            self._finish_interface_reconnect(router_id, interface_id, token=token)
+            return
+
+        if generation is None:
+            accepted = monitor.request_interface_reconnect(interface_id)
+        else:
+            accepted = monitor.request_interface_reconnect(
+                interface_id, expected_session_generation=generation,
+            )
+        if accepted is False:
+            self._finish_interface_reconnect(router_id, interface_id, token=token)
+            window.statusBar().showMessage(
+                "Команда не отправлена: сессия роутера завершилась или изменилась.", 5000,
+            )
+            return
 
         window.statusBar().showMessage(f"Переподключение «{interface_name}»...")
+
+    def _finish_interface_reconnect(
+        self, router_id: int | None, interface_id: str, *, token: object | None = None
+    ) -> bool:
+        window = self.window
+        tab = getattr(window, "internet_tab", None)
+        if tab is None:
+            return False
+        scope = {}
+        if router_id is not None and router_id != window.get_selected_router_id():
+            scope["router_id"] = router_id
+        if token is not None:
+            scope["token"] = token
+        return tab.finish_interface_reconnect(interface_id, **scope)
 
     def interface_reconnect_completed(
         self,
@@ -563,11 +615,11 @@ class RouterInterfaceActionsController:
         message: str,
     ) -> None:
         window = self.window
-        if router_id == window.get_selected_router_id() and hasattr(
-            window,
-            "internet_tab",
+        if (
+            not self._finish_interface_reconnect(router_id, interface_id)
+            or router_id != window.get_selected_router_id()
         ):
-            window.internet_tab.finish_interface_reconnect(interface_id)
+            return
 
         if success:
             QMessageBox.information(

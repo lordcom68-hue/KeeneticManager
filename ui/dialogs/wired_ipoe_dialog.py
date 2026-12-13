@@ -23,6 +23,19 @@ from PySide6.QtWidgets import (
 )
 
 
+def cable_port_identity(port: object) -> tuple[str, ...] | None:
+    """Keep the physical port and its role together across inventory changes."""
+    if not isinstance(port, dict) or not str(port.get("port_id") or "").strip():
+        return None
+    fields = ("port_id", "mode", "parent_id", "transport_id", "bridge_id", "current_access_vid")
+    return tuple("" if (value := port.get(field)) is None else str(value).strip() for field in fields)
+
+
+def cable_port_link(port: dict[str, Any]) -> str:
+    link = str(port.get("link") or "").strip().lower()
+    return link if link in {"up", "down"} else "unknown"
+
+
 class CableInternetCreationDialog(QDialog):
     """
     Единый мастер кабельного Интернета.
@@ -127,7 +140,8 @@ class CableInternetCreationDialog(QDialog):
         )
 
         self.port_combo = QComboBox()
-        self._available_ports: list[dict[str, Any]] = []
+        self.port_combo.setPlaceholderText("Выберите Ethernet-порт")
+        self._missing_port_name = ""
         self._existing_priority_count = max(
             0,
             int(existing_priority_count),
@@ -515,9 +529,7 @@ class CableInternetCreationDialog(QDialog):
         )
         root.addWidget(self.buttons)
 
-        self.port_combo.currentIndexChanged.connect(
-            self._update_port_warning
-        )
+        self.port_combo.currentIndexChanged.connect(self._port_selection_changed)
         self.protocol_combo.currentIndexChanged.connect(
             self._update_protocol_fields
         )
@@ -543,6 +555,7 @@ class CableInternetCreationDialog(QDialog):
         self._ports_refresh_timer.timeout.connect(
             self.ports_refresh_requested.emit
         )
+        self.finished.connect(self.stop_port_refresh)
         self._ports_refresh_timer.start()
 
         self._update_protocol_fields()
@@ -550,6 +563,9 @@ class CableInternetCreationDialog(QDialog):
         self._update_ipv4_fields()
         self._update_mac_fields()
         self._update_ping_fields()
+
+    def stop_port_refresh(self) -> None:
+        self._ports_refresh_timer.stop()
 
     def _rebuild_priority_options(
         self,
@@ -635,57 +651,35 @@ class CableInternetCreationDialog(QDialog):
     ) -> None:
         """Обновляет LAN-порты без закрытия мастера."""
         selected = self.port_combo.currentData()
-        selected_port_id = (
-            str(selected.get("port_id") or "")
-            if isinstance(selected, dict)
-            else ""
-        )
-
-        normalized = [
-            dict(port)
-            for port in (ports or [])
-            if isinstance(port, dict)
-            and str(port.get("port_id") or "").strip()
-        ]
-        self._available_ports = normalized
+        selected_key = cable_port_identity(selected)
+        normalized = [dict(port) for port in (ports or []) if cable_port_identity(port) is not None]
 
         self.port_combo.blockSignals(True)
         self.port_combo.clear()
-
         selected_index = -1
-
         for index, port in enumerate(normalized):
             display_name = self._port_display_name(port)
-            link = str(
-                port.get("link") or "unknown"
-            ).strip().lower()
+            state = {
+                "up": "кабель подключён",
+                "down": "кабель не подключён",
+                "unknown": "состояние кабеля неизвестно",
+            }[cable_port_link(port)]
+            self.port_combo.addItem(f"{display_name} — {state}", port)
 
-            if link == "up":
-                state = "кабель подключён"
-            elif link == "down":
-                state = "кабель не подключён"
-            else:
-                state = "состояние кабеля неизвестно"
-
-            self.port_combo.addItem(
-                f"{display_name} — {state}",
-                dict(port),
-            )
-
-            if str(port.get("port_id") or "") == selected_port_id:
+            if cable_port_identity(port) == selected_key:
                 selected_index = index
 
-        if normalized:
-            self.port_combo.setEnabled(True)
-            self.port_combo.setCurrentIndex(
-                selected_index if selected_index >= 0 else 0
-            )
+        if isinstance(selected, dict) and selected_key is not None and selected_index < 0:
+            self._missing_port_name = self._port_display_name(selected)
+
+        self.port_combo.setEnabled(bool(normalized))
+        if self._missing_port_name:
+            # This remains unselected even if the same port reappears.
+            self.port_combo.setCurrentIndex(-1)
+        elif normalized:
+            self.port_combo.setCurrentIndex(max(selected_index, 0))
         else:
-            self.port_combo.addItem(
-                "Свободных LAN-портов нет — ожидается обновление",
-                None,
-            )
-            self.port_combo.setEnabled(False)
+            self.port_combo.addItem("Свободных LAN-портов нет — ожидается обновление", None)
 
         self.port_combo.blockSignals(False)
 
@@ -716,8 +710,21 @@ class CableInternetCreationDialog(QDialog):
         self.error_label.clear()
         self.error_label.hide()
 
+    def _port_selection_changed(self) -> None:
+        if cable_port_identity(self.port_combo.currentData()) is not None:
+            self._missing_port_name = ""
+        self._update_port_warning()
+
     def _update_port_warning(self) -> None:
         port = self.port_combo.currentData()
+
+        if self._missing_port_name:
+            self.port_warning.setText(
+                f"Выбор порта {self._missing_port_name} сброшен: "
+                "он пропал из списка доступных в прежней роли. Выберите Ethernet-порт заново."
+            )
+            self._update_save_state()
+            return
 
         if not isinstance(port, dict):
             self.port_warning.setText(
@@ -729,10 +736,7 @@ class CableInternetCreationDialog(QDialog):
 
         display_name = self._port_display_name(port)
         mode = str(port.get("mode") or "").strip().lower()
-        link = str(
-            port.get("link")
-            or ""
-        ).lower()
+        link = cable_port_link(port)
 
         if mode == "dedicated_wan":
             role_text = (
@@ -878,20 +882,18 @@ class CableInternetCreationDialog(QDialog):
             return
 
         port = self.port_combo.currentData()
-        link = (
-            str(port.get("link") or "unknown").lower()
-            if isinstance(port, dict)
-            else "unknown"
-        )
+        link = cable_port_link(port) if isinstance(port, dict) else "unknown"
         protocol = str(
             self.protocol_combo.currentData()
             or "none"
         ).strip().lower()
         supported = protocol in {"none", "pppoe", "pptp", "l2tp"}
-        enabled = isinstance(port, dict) and supported
+        enabled = isinstance(port, dict) and supported and not self._missing_port_name
         save_button.setEnabled(enabled)
 
-        if not isinstance(port, dict):
+        if self._missing_port_name:
+            tooltip = "Выберите Ethernet-порт заново."
+        elif not isinstance(port, dict):
             tooltip = "Свободный LAN-порт пока не найден."
         elif not supported:
             tooltip = "Выбранный протокол пока не поддерживается."
@@ -1025,9 +1027,10 @@ class CableInternetCreationDialog(QDialog):
 
         port = self.port_combo.currentData()
 
-        if not isinstance(port, dict):
+        if self._missing_port_name or not isinstance(port, dict):
             self._show_error(
-                "Свободный Ethernet-порт не найден."
+                "Выберите Ethernet-порт заново."
+                if self._missing_port_name else "Свободный Ethernet-порт не найден."
             )
             return
 

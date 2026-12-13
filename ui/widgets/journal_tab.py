@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QTableWidget,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from core.services.journal_event_analyzer import JournalEventAnalyzer
 
+from ui.message_boxes import ask_yes_no
 from ui.web_style import SemanticItemDelegate
 
 
@@ -118,12 +120,13 @@ class JournalTab(QWidget):
         self.copy_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_selected)
         self.export_button = QPushButton("Экспорт CSV")
+        self.export_button.setToolTip("Сохранить записи журнала без обезличивания")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_csv)
         self.archive_button = QPushButton("Архив ZIP")
         self.archive_button.setEnabled(False)
         self.archive_button.setToolTip(
-            "Сохранить отфильтрованные записи и пояснения в диагностический ZIP"
+            "Сохранить записи журнала и параметры поиска без обезличивания"
         )
         self.archive_button.clicked.connect(self.export_diagnostic_archive)
         self.refresh_button = QPushButton("Обновить")
@@ -719,24 +722,47 @@ class JournalTab(QWidget):
             f"Скопировано записей: {len(lines)}."
         )
 
-    def export_csv(self) -> None:
-        if not self._visible_entries:
+    def _choose_journal_export(self, suffix: str) -> Path | None:
+        # Do not export the old, broader list while search is still debounced.
+        if self._filter_timer.isActive():
+            self.apply_filter()
+        entries = self._visible_entries
+        if not entries:
             self.message_requested.emit("Нет записей для экспорта.")
-            return
-        default_name = (
-            f"keenetic_journal_router_{self._router_id or 'unknown'}.csv"
-        )
-        filename, _selected_filter = QFileDialog.getSaveFileName(
+            return None
+        extra = " В ZIP также попадут текст поиска и фильтры." if suffix == ".zip" else ""
+        answer = ask_yes_no(
             self,
-            "Экспорт системного журнала",
-            default_name,
-            "CSV (*.csv)",
+            "Экспорт журнала без обезличивания",
+            "Записи сохранятся без обезличивания. В них могут быть IP- и MAC-адреса, "
+            f"имена устройств и другие личные данные.{extra}\n\n"
+            "Для поддержки откройте «Управление» (Настройки) → "
+            "«Включить режим разработчика» → «Создать диагностический архив». "
+            "Проверьте архив перед отправкой.\n\n"
+            "Сохранить исходный журнал для себя?",
+            icon=QMessageBox.Icon.Warning,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить журнал без обезличивания",
+            f"keenetic_journal_router_{self._router_id or 'unknown'}{suffix}",
+            f"{suffix[1:].upper()} (*{suffix})",
         )
         if not filename:
-            return
+            return None
+        if entries is not self._visible_entries or self._filter_timer.isActive():
+            self.message_requested.emit("Журнал изменился. Проверьте записи и повторите экспорт.")
+            return None
         path = Path(filename)
-        if path.suffix.lower() != ".csv":
-            path = path.with_suffix(".csv")
+        return path if path.suffix.lower() == suffix else path.with_suffix(suffix)
+
+    def export_csv(self) -> None:
+        path = self._choose_journal_export(".csv")
+        if path is None:
+            return
         try:
             with path.open("w", encoding="utf-8-sig", newline="") as stream:
                 self._write_csv(stream, self._visible_entries)
@@ -746,23 +772,9 @@ class JournalTab(QWidget):
         self.message_requested.emit(f"Журнал сохранён: {path}")
 
     def export_diagnostic_archive(self) -> None:
-        if not self._visible_entries:
-            self.message_requested.emit("Нет записей для экспорта.")
+        path = self._choose_journal_export(".zip")
+        if path is None:
             return
-        default_name = (
-            f"keenetic_journal_router_{self._router_id or 'unknown'}.zip"
-        )
-        filename, _selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "Диагностический архив журнала",
-            default_name,
-            "ZIP (*.zip)",
-        )
-        if not filename:
-            return
-        path = Path(filename)
-        if path.suffix.lower() != ".zip":
-            path = path.with_suffix(".zip")
         try:
             self.write_diagnostic_archive(path)
         except (OSError, TypeError, ValueError, zipfile.BadZipFile) as error:

@@ -1338,9 +1338,13 @@ class MainWindow(QMainWindow):
             interface_id, interface_name
         )
 
+    @Slot(int, str, bool, str)
     def interface_reconnect_completed(
         self, router_id: int, interface_id: str, success: bool, message: str
     ) -> None:
+        sender = self.sender()
+        if sender is None or sender is not self.router_monitors.get(router_id):
+            return
         return self.interface_actions_controller.interface_reconnect_completed(
             router_id, interface_id, success, message
         )

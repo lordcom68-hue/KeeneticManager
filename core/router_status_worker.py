@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from dataclasses import dataclass
 
 from PySide6.QtCore import (
     QCoreApplication,
@@ -19,8 +20,20 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QSslConfigur
 
 from core.services.crash_report_service import report_background_exception
 from core.services.reachability import ReachabilityTracker
-from core.services.router_endpoint import router_endpoints
-from core.services.router_probe import RouterProbe, router_probe_tls
+from core.services.router_endpoint import (
+    RouterProbeRoute,
+    RouterRoute,
+    router_endpoints,
+    router_probe_routes,
+)
+from core.services.router_probe import RouterProbe, RouterProbeResult, router_probe_tls
+
+
+@dataclass(frozen=True, slots=True)
+class ManualRouterCheck:
+    token: int
+    router_id: int
+    routes: tuple[RouterProbeRoute, ...]
 
 
 class RouterStatusWorker(QThread):
@@ -28,8 +41,10 @@ class RouterStatusWorker(QThread):
 
     observation = Signal(int, int, bool, str)  # id, profile generation, reachable, route
     freshness_changed = Signal(int, int, bool)  # id, profile generation, stale
+    manual_result = Signal(object, str, object)  # token, route, RouterProbeResult
     _wake = Signal()
     MAX_PARALLEL = 4
+    MANUAL_TIMEOUT_SECONDS = 3.0
 
     def __init__(self, interval_seconds=3.0, timeout_seconds=1.5, paused=False, parent=None):
         super().__init__(parent)
@@ -43,6 +58,8 @@ class RouterStatusWorker(QThread):
         self._refresh_requested = False
         self._stop_event = threading.Event()
         self._reachability = ReachabilityTracker(failure_threshold=3)
+        self._next_manual_token = 0
+        self._manual_check: ManualRouterCheck | None = None
 
     @property
     def freshness_seconds(self) -> float:
@@ -67,6 +84,8 @@ class RouterStatusWorker(QThread):
                     self._generations[rid] = self._next_generation
             self._reachability.retain_only(stable)
             self._routers = current
+            if self._manual_check is not None and self._manual_check.router_id not in stable:
+                self._manual_check = None
         self._wake.emit()
 
     def is_current(self, router_id: int, generation: int) -> bool:
@@ -79,6 +98,29 @@ class RouterStatusWorker(QThread):
                 return
             self._refresh_requested = True
         self._wake.emit()
+
+    def request_manual_check(self, router_id: int) -> ManualRouterCheck | None:
+        """Request a one-off check of exactly one saved profile, even while paused."""
+        with self._lock:
+            profile = next((r for r in self._routers if int(r["id"]) == router_id), None)
+            if profile is None or self._stop_event.is_set():
+                return None
+            self._next_manual_token += 1
+            check = ManualRouterCheck(self._next_manual_token, router_id, router_probe_routes(profile))
+            self._manual_check = check
+        self._wake.emit()
+        return check
+
+    def cancel_manual_check(self, token: int) -> None:
+        with self._lock:
+            if self._manual_check is None or self._manual_check.token != token:
+                return
+            self._manual_check = None
+        self._wake.emit()
+
+    def _manual_snapshot(self) -> ManualRouterCheck | None:
+        with self._lock:
+            return self._manual_check if not self._stop_event.is_set() else None
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
@@ -153,6 +195,8 @@ class _StatusSchedule(QObject):
         self._forced: set[tuple[int, int]] = set()
         self._valid_until: dict[tuple[int, int], float] = {}
         self._stale: set[tuple[int, int]] = set()
+        self._manual_plan: ManualRouterCheck | None = None
+        self._manual_active: dict[RouterRoute, RouterProbe] = {}
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.pump)
@@ -162,6 +206,7 @@ class _StatusSchedule(QObject):
 
     def cancel(self) -> None:
         self._timer.stop()
+        self._cancel_manual()
         for key in tuple(self._active):
             self._cancel_probe(key)
 
@@ -170,6 +215,54 @@ class _StatusSchedule(QObject):
         probe.cancel()
         probe.deleteLater()
 
+    def _cancel_manual(self) -> None:
+        for route, probe in tuple(self._manual_active.items()):
+            self._release_manual(route, probe)
+
+    def _release_manual(self, route: RouterRoute, probe: RouterProbe) -> None:
+        if self._manual_active.get(route) is probe:
+            self._manual_active.pop(route)
+            probe.cancel()
+            probe.deleteLater()
+
+    def _emit_manual(
+        self, plan: ManualRouterCheck, route: RouterRoute, detail: RouterProbeResult
+    ) -> None:
+        if self._worker._manual_snapshot() is plan:
+            self._worker.manual_result.emit(plan.token, route, detail)
+
+    def _start_manual(self, plan: ManualRouterCheck, item: RouterProbeRoute) -> None:
+        if item.endpoint is None or self._worker._manual_snapshot() is not plan:
+            return
+        route = item.route
+        try:
+            probe = RouterProbe(
+                self._manager, (item.endpoint,), self._worker.MANUAL_TIMEOUT_SECONDS, self._tls, self,
+            )
+            self._manual_active[route] = probe
+            probe.endpoint_checked.connect(lambda detail: self._emit_manual(plan, route, detail))
+            probe.finished.connect(lambda _ok, _url: self._release_manual(route, probe))
+            probe.start()
+        except Exception as error:
+            live = self._manual_active.get(route)
+            if live is not None:
+                self._release_manual(route, live)
+            report_background_exception(
+                "router_status_worker.manual_probe", error, details={"router_id": plan.router_id}
+            )
+            self._emit_manual(plan, route, RouterProbeResult("internal_error"))
+
+    def _sync_manual(self) -> None:
+        plan = self._worker._manual_snapshot()
+        if self._manual_plan is plan:
+            return
+        self._cancel_manual()
+        self._manual_plan = plan
+        if plan is not None:
+            # At most two independent probes, outside the periodic FIFO.
+            for item in plan.routes:
+                self._start_manual(plan, item)
+
     @Slot()
     def pump(self) -> None:
         if self._worker._stop_event.is_set():
@@ -177,6 +270,7 @@ class _StatusSchedule(QObject):
             self._loop.quit()
             return
         self._timer.stop()
+        self._sync_manual()
         profiles, paused, refresh = self._worker._snapshot()
         now = time.monotonic()
         for key in self._due.keys() - profiles.keys():

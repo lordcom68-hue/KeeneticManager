@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import time
+from dataclasses import dataclass
+from typing import Literal
 
 from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
 from PySide6.QtNetwork import (
@@ -18,6 +20,19 @@ from PySide6.QtNetwork import (
 )
 
 from core.services.router_endpoint import RouterEndpoint, is_keenetic_version
+
+
+ProbeOutcome = Literal[
+    "confirmed", "unconfirmed", "timeout", "dns_error", "tls_error", "connection_refused",
+    "network_error", "redirect", "http_error", "internal_error",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RouterProbeResult:
+    outcome: ProbeOutcome
+    elapsed_ms: int | None = None
+    http_status: int | None = None
 
 
 def router_probe_tls() -> QSslConfiguration:
@@ -55,6 +70,7 @@ class RouterProbe(QObject):
     """
 
     finished = Signal(bool, str)
+    endpoint_checked = Signal(object)  # RouterProbeResult, no addresses or payloads
     MAX_VERSION_BYTES = 32_768
 
     def __init__(
@@ -72,13 +88,14 @@ class RouterProbe(QObject):
         self._tls = tls
         self._endpoint: RouterEndpoint | None = None
         self._reply: QNetworkReply | None = None
+        self._started_at = 0.0
         self._deadline = 0.0
         self._done = False
         self._body = bytearray()
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.timeout.connect(self._next_endpoint)
+        self._timer.timeout.connect(self._timeout_endpoint)
 
     def start(self) -> None:
         self._next_endpoint()
@@ -109,7 +126,8 @@ class RouterProbe(QObject):
         if self._endpoint is None:
             self._finish(False)
             return
-        self._deadline = time.monotonic() + self._timeout
+        self._started_at = time.monotonic()
+        self._deadline = self._started_at + self._timeout
         self._timer.start(max(1, round(self._timeout * 1_000)))
         self._get("/auth")
 
@@ -146,9 +164,26 @@ class RouterProbe(QObject):
         if self._done or self._reply is not reply:
             return False
         if time.monotonic() >= self._deadline:
-            self._next_endpoint()
+            self._timeout_endpoint()
             return False
         return True
+
+    def _timeout_endpoint(self) -> None:
+        self._complete_endpoint("timeout")
+
+    def _complete_endpoint(self, outcome: ProbeOutcome, status: int | None = None) -> None:
+        if self._done or self._endpoint is None:
+            return
+        self._timer.stop()
+        self._discard_reply()
+        elapsed_ms = max(0, round((time.monotonic() - self._started_at) * 1000))
+        self.endpoint_checked.emit(RouterProbeResult(outcome, elapsed_ms, status))
+        if self._done:
+            return
+        if outcome == "confirmed":
+            self._finish(True)
+        else:
+            self._next_endpoint()
 
     @staticmethod
     def _status(reply: QNetworkReply) -> int:
@@ -161,6 +196,26 @@ class RouterProbe(QObject):
                 return bytes(value)
         return b""
 
+    @staticmethod
+    def _network_outcome(reply: QNetworkReply) -> ProbeOutcome:
+        errors = QNetworkReply.NetworkError
+        return {
+            errors.HostNotFoundError: "dns_error",
+            errors.SslHandshakeFailedError: "tls_error",
+            errors.ConnectionRefusedError: "connection_refused",
+            errors.TimeoutError: "timeout",
+        }.get(reply.error(), "network_error")
+
+    def _unexpected_reply(self, reply: QNetworkReply, status: int) -> None:
+        if 300 <= status < 400:
+            self._complete_endpoint("redirect", status)
+        elif status >= 400:
+            self._complete_endpoint("http_error", status)
+        elif status and reply.error() == QNetworkReply.NetworkError.NoError:
+            self._complete_endpoint("unconfirmed", status)
+        else:
+            self._complete_endpoint(self._network_outcome(reply), status or None)
+
     def _auth_response(self, reply: QNetworkReply, *, final: bool = False) -> None:
         if not self._valid(reply):
             return
@@ -169,27 +224,28 @@ class RouterProbe(QObject):
             if all(
                 self._header(reply, key).strip() for key in (b"x-ndm-realm", b"x-ndm-challenge")
             ):
-                self._finish(True)
+                self._complete_endpoint("confirmed", status)
             else:
-                self._next_endpoint()
+                self._complete_endpoint("unconfirmed", status)
         elif status == 200 and b"html" not in self._header(reply, b"content-type").lower():
             self._discard_reply()
             self._get("/rci/show/version")
         elif status or final:
-            self._next_endpoint()
+            self._unexpected_reply(reply, status)
 
     def _read_version(self, reply: QNetworkReply) -> None:
         if self._valid(reply):
             remaining = self.MAX_VERSION_BYTES + 1 - len(self._body)
             self._body.extend(bytes(reply.read(remaining)))
             if len(self._body) > self.MAX_VERSION_BYTES:
-                self._next_endpoint()
+                self._complete_endpoint("unconfirmed", 200)
 
     def _version_response(self, reply: QNetworkReply) -> None:
         if not self._valid(reply):
             return
-        if self._status(reply) != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
-            self._next_endpoint()
+        status = self._status(reply)
+        if status != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
+            self._unexpected_reply(reply, status)
             return
         self._read_version(reply)
         if self._reply is not reply:  # oversize body or deadline already handled
@@ -198,7 +254,4 @@ class RouterProbe(QObject):
             valid = is_keenetic_version(json.loads(self._body))
         except (ValueError, RecursionError):
             valid = False
-        if valid:
-            self._finish(True)
-        else:
-            self._next_endpoint()
+        self._complete_endpoint("confirmed" if valid else "unconfirmed", status)

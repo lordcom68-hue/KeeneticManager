@@ -232,6 +232,7 @@ class RouterMonitor(QThread):
         )
 
         if result.success:
+            self._authentication_blocked = False
             result.connection_state = "connected"
             result.confirmed_offline = False
             result.transient_failure_suppressed = False
@@ -241,26 +242,11 @@ class RouterMonitor(QThread):
             )
             return result
 
-        handoff_mode = self.expected_handoff_mode()
-        if handoff_mode:
-            target_title = {
-                "keendns": "KeenDNS",
-                "local": "локальный адрес",
-                "auto": "роутер после перезагрузки",
-            }.get(handoff_mode, "роутер")
-            result.connection_state = "handoff"
-            result.confirmed_offline = False
-            result.transient_failure_suppressed = True
-            result.last_result_message = (
-                f"Переключение режима выполнено. Ожидается подключение через {target_title}."
-            )
-            client.transport.record_monitor_state(
-                "handoff",
-                result.last_result_message,
-            )
-            return result
-
         if authentication_required:
+            # The retry loop pauses on a rejected login. Never leave the UI
+            # waiting for a handoff that cannot make any more progress.
+            self._authentication_blocked = True
+            self.complete_expected_handoff()
             result.connection_state = "authentication_required"
             result.confirmed_offline = False
             result.transient_failure_suppressed = False
@@ -268,6 +254,25 @@ class RouterMonitor(QThread):
                 "authentication_required",
                 result.last_result_message
                 or "Требуется проверить логин и пароль.",
+            )
+            return result
+
+        handoff_mode = self.expected_handoff_mode()
+        if handoff_mode:
+            target_title = {
+                "keendns": "через KeenDNS",
+                "local": "по локальному адресу",
+                "auto": "по доступному адресу профиля",
+            }[handoff_mode]
+            result.connection_state = "handoff"
+            result.confirmed_offline = False
+            result.transient_failure_suppressed = True
+            result.last_result_message = (
+                f"Ожидается подтверждение подключения {target_title}."
+            )
+            client.transport.record_monitor_state(
+                "handoff",
+                result.last_result_message,
             )
             return result
 
@@ -422,7 +427,9 @@ class RouterMonitor(QThread):
                 if result.success:
                     self.complete_expected_handoff()
 
-                self._observe_action_session(client, confirmed=result.success)
+                result.action_session_generation = self._observe_action_session(
+                    client, confirmed=result.success,
+                )
                 result = self.apply_reachability_state(
                     result,
                     client,
@@ -435,16 +442,7 @@ class RouterMonitor(QThread):
                 if not result.success:
                     client.close()
 
-                if result.success:
-                    self._authentication_blocked = False
-                elif (
-                    str(
-                        getattr(result, "failure_kind", "")
-                        or ""
-                    ).strip().lower()
-                    == "authentication"
-                ):
-                    self._authentication_blocked = True
+                if result.connection_state == "authentication_required":
                     continue
 
                 # После одноразового обновления при паузе сразу
@@ -585,13 +583,13 @@ class RouterMonitor(QThread):
         self,
         mode: str,
         context: dict[str, Any],
-    ) -> None:
-        self._put_action(
+        *,
+        expected_session_generation: int | None = None,
+    ) -> bool:
+        return self._put_action(
             "rescue_mode",
-            (
-                str(mode),
-                dict(context),
-            ),
+            (str(mode), dict(context)),
+            expected_session_generation=expected_session_generation,
         )
 
     def request_delete_wifi_network(
@@ -680,10 +678,13 @@ class RouterMonitor(QThread):
     def request_interface_reconnect(
         self,
         interface_id: str,
-    ) -> None:
-        self._put_action(
+        *,
+        expected_session_generation: int | None = None,
+    ) -> bool:
+        return self._put_action(
             "interface_reconnect",
             str(interface_id),
+            expected_session_generation=expected_session_generation,
         )
 
     def request_internet_priorities(
@@ -758,28 +759,45 @@ class RouterMonitor(QThread):
         self._action_session = None
         self._action_session_generation += 1
 
-    def _observe_action_session(self, client: KeeneticClient, *, confirmed: bool) -> None:
+    def _observe_action_session(self, client: KeeneticClient, *, confirmed: bool) -> int | None:
         with self._lock:
             actual = self._current_action_session(client) if confirmed and self._running else None
             if actual is not self._action_session:
                 self._invalidate_action_session_locked()
                 self._action_session = actual
+            return self._action_session_generation if actual is not None else None
+
+    def _live_action_generation_locked(self) -> int | None:
+        if (
+            self._running
+            and self._action_session is not None
+            and self._action_session is self._current_action_session(self._active_client)
+        ):
+            return self._action_session_generation
+        return None
+
+    def current_action_session_generation(self) -> int | None:
+        with self._lock:
+            return self._live_action_generation_locked()
+
+    def has_action_session(self, generation: int) -> bool:
+        return generation == self.current_action_session_generation()
 
     def _put_action(
         self,
         action_type: str,
         payload: object,
-    ) -> None:
+        *,
+        expected_session_generation: int | None = None,
+    ) -> bool:
         normalized_type = str(action_type)
         bound = self._requires_live_session(normalized_type)
         with self._lock:
-            generation = (
-                self._action_session_generation
-                if bound
-                and self._action_session is not None
-                and self._action_session is self._current_action_session(self._active_client)
-                else None
-            )
+            generation = self._live_action_generation_locked() if bound else None
+            # An approved preview belongs to the session that produced it,
+            # not a replacement that appeared during or after the dialog.
+            if expected_session_generation is not None and expected_session_generation != generation:
+                return False
             request = RouterActionRequest(
                 action_type=normalized_type,
                 payload=payload,
@@ -798,6 +816,7 @@ class RouterMonitor(QThread):
             self._wake_event.set()
         else:
             self._cancel_queued_action(request, "мониторинг уже остановлен")
+        return running
 
     def _queued_action_rejection(
         self, action: RouterActionRequest, client: KeeneticClient,
@@ -1473,7 +1492,9 @@ class RouterMonitor(QThread):
                 ),
             )
 
-        self._observe_action_session(client, confirmed=result.success)
+        result.action_session_generation = self._observe_action_session(
+            client, confirmed=result.success,
+        )
         result = self.apply_reachability_state(
             result,
             client,

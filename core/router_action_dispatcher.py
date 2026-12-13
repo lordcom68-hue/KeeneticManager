@@ -788,6 +788,7 @@ class RouterActionDispatcher:
         result = service.run(
             local_ip=router.get("local_ip"),
             keendns=router.get("keendns"),
+            connection_mode=router.get("connection_mode") or "auto",
             progress=lambda value, message: (
                 self.router_self_check_progress.emit(
                     self.router_id,
@@ -882,7 +883,7 @@ class RouterActionDispatcher:
         if reboot_expected:
             self.begin_expected_handoff(
                 client,
-                "auto",
+                str(self.router_snapshot().get("connection_mode") or "auto"),
                 timeout_seconds=self.FIRMWARE_UPDATE_HANDOFF_SECONDS,
             )
         return not reboot_expected

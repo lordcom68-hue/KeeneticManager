@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.services.rci_transport import RciTransport
+from core.services.router_endpoint import parse_endpoint
 from core.services.runtime_paths import (
     router_self_check_history_path,
     router_self_check_path,
@@ -241,6 +242,7 @@ class RouterSelfCheckService:
         *,
         local_ip: str | None,
         keendns: str | None,
+        connection_mode: str = "auto",
         progress: ProgressCallback | None = None,
         cancelled: CancellationCheck | None = None,
         check_keys: set[str] | tuple[str, ...] | list[str] | None = None,
@@ -293,7 +295,7 @@ class RouterSelfCheckService:
                 )
             )
 
-        candidates = self._channel_candidates(local_ip, keendns)
+        candidates = self._channel_candidates(local_ip, keendns, connection_mode)
         for index, (key, title, target, connection_type) in enumerate(candidates):
             if selected is not None and key not in selected:
                 continue
@@ -402,27 +404,24 @@ class RouterSelfCheckService:
         notify(100, "Самопроверка завершена.")
         return result
 
+    @staticmethod
     def _channel_candidates(
-        self,
         local_ip: str | None,
         keendns: str | None,
-    ) -> tuple[tuple[str, str, str, str], ...]:
-        builder = getattr(getattr(self.client, "transport", None), "build_url", None)
-        if not callable(builder):
-            builder = RciTransport.build_url
-        local_target = (
-            builder(str(local_ip), "http")
-            if str(local_ip or "").strip()
-            else ""
-        )
-        keendns_target = (
-            builder(str(keendns), "https")
-            if str(keendns or "").strip()
-            else ""
-        )
+        connection_mode: str,
+    ) -> tuple[tuple[str, str, str | None, str], ...]:
+        # Keep the historical local_http result key, even for explicit HTTPS.
+        mode = str(connection_mode or "auto").strip().lower()
+        local = parse_endpoint(local_ip, remote=False)
+        remote = parse_endpoint(keendns, remote=True)
+        local_title = "Локальный HTTPS" if local and local.scheme == "https" else "Локальный HTTP"
+        local_target = local.url if local else ""
+        remote_target = remote.url if remote else ""
         return (
-            ("local_http", "Локальный HTTP", local_target, "Локальная сеть"),
-            ("keendns_https", "KeenDNS HTTPS", keendns_target, "KeenDNS"),
+            ("local_http", local_title,
+             local_target if mode in {"auto", "local"} else None, "Локальная сеть"),
+            ("keendns_https", "KeenDNS HTTPS",
+             remote_target if mode in {"auto", "keendns"} else None, "KeenDNS"),
         )
 
     def _probe_channel(
@@ -430,7 +429,7 @@ class RouterSelfCheckService:
         *,
         key: str,
         title: str,
-        target: str,
+        target: str | None,
         connection_type: str,
     ) -> RouterSelfCheckItem:
         if not target:
@@ -439,7 +438,11 @@ class RouterSelfCheckService:
                 category="Подключение",
                 title=title,
                 status="skipped",
-                summary="Адрес этого канала не настроен.",
+                summary=(
+                    "Канал отключён в профиле подключения."
+                    if target is None
+                    else "Адрес этого канала не задан или некорректен."
+                ),
             )
 
         timeout = min(
@@ -737,7 +740,7 @@ class RouterSelfCheckService:
                 new_problem = self._is_problem(item.status)
                 if not old_problem and new_problem:
                     change = "new_problem"
-                elif old_problem and not new_problem:
+                elif old_problem and item.status == "passed":
                     change = "resolved"
                 elif old.status != item.status:
                     change = "changed"
@@ -759,6 +762,10 @@ class RouterSelfCheckService:
             replacement_item = replacement_by_key.get(old.key)
             if replacement_item is not None:
                 merged.append(replacement_item)
+            elif "full_refresh" in replacement_by_key and old.key in self.SNAPSHOT_CHECK_KEYS:
+                # A failed snapshot has one aggregate row; success has a row
+                # per section instead. Do not retain rows from the other shape.
+                continue
             else:
                 merged.append(
                     replace(

@@ -28,6 +28,7 @@ class RouterConnectionController:
         self.monitors: dict[int, RouterMonitor] = {}
         self.stopping_monitors: dict[int, RouterMonitor] = {}
         self.pending_reconnects: set[int] = set()
+        self._deferred_reconnect: object | None = None
         self.status_worker = status_worker_factory(
             interval_seconds=3.0,
             timeout_seconds=1.2,
@@ -238,7 +239,10 @@ class RouterConnectionController:
         )
 
     def connect_selected(self) -> None:
+        self._deferred_reconnect = None
         window = self.window
+        if getattr(window, "_shutdown_in_progress", False):
+            return
         router_id = window.get_selected_router_id()
         if router_id is None:
             return
@@ -421,6 +425,7 @@ class RouterConnectionController:
         window.sync_developer_mode_for_selected_router()
 
     def disconnect_selected(self) -> None:
+        self._deferred_reconnect = None
         window = self.window
         router_id = window.get_selected_router_id()
         if router_id is None:
@@ -559,6 +564,11 @@ class RouterConnectionController:
         monitor: RouterMonitor,
     ) -> None:
         window = self.window
+        if (
+            self.monitors.get(router_id) is monitor
+            or self.stopping_monitors.get(router_id) is monitor
+        ) and hasattr(window, "internet_tab"):
+            window.internet_tab.cancel_reconnects_for_router(router_id)
         if self.monitors.get(router_id) is monitor:
             self.monitors.pop(router_id, None)
         if self.stopping_monitors.get(router_id) is monitor:
@@ -582,4 +592,17 @@ class RouterConnectionController:
             reconnect_requested
             and window.get_selected_router_id() == router_id
         ):
-            QTimer.singleShot(0, self.connect_selected)
+            # A stop, another connection request or a selection change can
+            # arrive between the old thread's finish and the next Qt turn.
+            token = self._deferred_reconnect = object()
+
+            def reconnect_if_current() -> None:
+                if self._deferred_reconnect is not token:
+                    return
+                self._deferred_reconnect = None
+                if not getattr(window, "_shutdown_in_progress", False) and (
+                    window.get_selected_router_id() == router_id
+                ):
+                    self.connect_selected()
+
+            QTimer.singleShot(0, reconnect_if_current)

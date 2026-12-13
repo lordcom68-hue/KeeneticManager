@@ -483,6 +483,11 @@ class DiagnosticsService:
 
         state = dict(connection_state or {})
         router_connected = bool(state.get("router_connected", False))
+        if state.get("router_connected") is False:
+            # The session can end between queuing export and running it.
+            # Drop only the export copy of any partial in-memory snapshot;
+            # use the same confirmed cache fallback as an offline export.
+            diagnostics.snapshots.clear()
 
         cached_snapshot: dict[str, Any] | None = None
         if diagnostics.snapshots:

@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QTimer,
     Qt,
     Signal,
+    Slot,
 )
 from PySide6.QtWidgets import (
     QDialog,
@@ -1398,6 +1399,7 @@ class InternetManagementItem(QFrame):
         self.display_name = "Интернет-подключение"
         self.enabled = True
         self._action_pending = False
+        self._reconnect_pending = False
 
         self.setObjectName(
             "internetManagementItem"
@@ -1510,6 +1512,8 @@ class InternetManagementItem(QFrame):
             or connection.get("name")
             or ""
         ).strip()
+        if interface_id != self.interface_id:
+            self._reconnect_pending = False
         self.interface_id = interface_id
 
         title = str(
@@ -1582,7 +1586,9 @@ class InternetManagementItem(QFrame):
                 "Выключить"
             )
 
-        self._action_pending = False
+        # A snapshot can precede completion of a queued reconnect. It shows
+        # fresh device data, but says nothing about that particular command.
+        self._action_pending = self._reconnect_pending
         has_interface = bool(self.interface_id)
         delete_supported = bool(
             connection.get("delete_supported")
@@ -1604,7 +1610,7 @@ class InternetManagementItem(QFrame):
         ).strip()
 
         self.reconnect_button.setText(
-            "Переподключить"
+            "Выполняется..." if self._reconnect_pending else "Переподключить"
         )
         self.toggle_button.setText(
             "Включить"
@@ -1614,7 +1620,7 @@ class InternetManagementItem(QFrame):
         self.delete_button.setText("Удалить")
 
         self.settings_button.setEnabled(
-            has_interface
+            has_interface and not self._action_pending
         )
         self.settings_button.setToolTip(
             (
@@ -1634,13 +1640,13 @@ class InternetManagementItem(QFrame):
             )
         )
         self.toggle_button.setEnabled(
-            has_interface
+            has_interface and not self._action_pending
         )
         self.reconnect_button.setEnabled(
-            has_interface and enabled
+            has_interface and enabled and not self._action_pending
         )
         self.delete_button.setEnabled(
-            has_interface and delete_supported
+            has_interface and delete_supported and not self._action_pending
         )
         if delete_supported:
             port_label = str(
@@ -1827,6 +1833,8 @@ class InternetManagementItem(QFrame):
         )
 
     def finish_protocol_change_action(self) -> None:
+        if self._reconnect_pending:
+            return
         self._action_pending = False
         self.settings_button.setText("Настроить")
         has_interface = bool(self.interface_id)
@@ -1850,6 +1858,16 @@ class InternetManagementItem(QFrame):
         ):
             return
 
+        self.begin_reconnect_action()
+        self.reconnect_requested.emit(
+            self.interface_id,
+            self.display_name,
+        )
+
+    def begin_reconnect_action(self) -> None:
+        if self._reconnect_pending:
+            return
+        self._reconnect_pending = True
         self._action_pending = True
         self.settings_button.setEnabled(False)
         self.reconnect_button.setEnabled(False)
@@ -1859,11 +1877,6 @@ class InternetManagementItem(QFrame):
             "Выполняется..."
         )
 
-        self.reconnect_requested.emit(
-            self.interface_id,
-            self.display_name,
-        )
-
     def finish_reconnect_action(self) -> None:
         """
         Немедленно возвращает кнопки из состояния ожидания.
@@ -1871,6 +1884,9 @@ class InternetManagementItem(QFrame):
         Следующий refresh всё равно подтвердит фактическое
         состояние интерфейса, но UI больше не зависит от него.
         """
+        if not self._reconnect_pending:
+            return
+        self._reconnect_pending = False
         self._action_pending = False
         self.reconnect_button.setText(
             "Переподключить"
@@ -1939,6 +1955,8 @@ class InternetManagementItem(QFrame):
         )
 
     def finish_delete_action(self) -> None:
+        if self._reconnect_pending:
+            return
         self._action_pending = False
         self.delete_button.setText("Удалить")
         has_interface = bool(self.interface_id)
@@ -2030,6 +2048,9 @@ class InternetTab(QWidget):
             str,
             InternetManagementItem,
         ] = {}
+        # Keep command state even if a new snapshot temporarily omits a row,
+        # or the user moves to another router while the operation runs.
+        self._pending_interface_reconnects: dict[int, dict[str, object]] = {}
         self.management_expanded = False
 
         root = QVBoxLayout(self)
@@ -2558,7 +2579,7 @@ class InternetTab(QWidget):
                     self.interface_state_change_requested
                 )
                 item.reconnect_requested.connect(
-                    self.interface_reconnect_requested
+                    self._request_interface_reconnect
                 )
                 item.settings_change_requested.connect(
                     self.interface_settings_change_requested
@@ -2577,6 +2598,9 @@ class InternetTab(QWidget):
                     connection
                 )
 
+            if interface_id in self._pending_interface_reconnects.get(self.router_id, ()):
+                item.begin_reconnect_action()
+
             self.management_items_layout.insertWidget(
                 position,
                 item,
@@ -2589,16 +2613,43 @@ class InternetTab(QWidget):
             bool(connections)
         )
 
-    def finish_interface_reconnect(
-        self,
-        interface_id: str,
-    ) -> None:
-        item = self.management_items.get(
-            str(interface_id)
-        )
+    @Slot(str, str)
+    def _request_interface_reconnect(self, interface_id: str, name: str) -> None:
+        if (
+            self.router_id is None
+            or self.sender() is not self.management_items.get(interface_id)
+        ):
+            return
+        pending = self._pending_interface_reconnects.setdefault(self.router_id, {})
+        if interface_id not in pending:
+            pending[interface_id] = object()
+            self.interface_reconnect_requested.emit(interface_id, name)
 
-        if item is not None:
-            item.finish_reconnect_action()
+    def interface_reconnect_token(self, interface_id: str, router_id: int) -> object | None:
+        return self._pending_interface_reconnects.get(router_id, {}).get(interface_id)
+
+    def finish_interface_reconnect(
+        self, interface_id: str, *, router_id: int | None = None, token: object | None = None
+    ) -> bool:
+        target = self.router_id if router_id is None else router_id
+        pending = self._pending_interface_reconnects.get(target)
+        if (
+            pending is None or interface_id not in pending
+            or (token is not None and pending[interface_id] is not token)
+        ):
+            return False
+        pending.pop(interface_id)
+        if not pending:
+            self._pending_interface_reconnects.pop(target, None)
+        if target == self.router_id:
+            item = self.management_items.get(interface_id)
+            if item is not None:
+                item.finish_reconnect_action()
+        return True
+
+    def cancel_reconnects_for_router(self, router_id: int) -> None:
+        for interface_id in tuple(self._pending_interface_reconnects.get(router_id, ())):
+            self.finish_interface_reconnect(interface_id, router_id=router_id)
 
     def finish_protocol_change(
         self,
@@ -2639,9 +2690,8 @@ class InternetTab(QWidget):
             return
 
         self.router_id = router_id
-        self.clear_cards()
-        self._clear_management_items()
-        self.priorities = {}
+        # Optimistic priority changes belong only to the previous router.
+        self.clear()
         self.expansion_states = {}
         self.management_expanded = False
         self.summary_toggle_button.blockSignals(True)
@@ -2816,6 +2866,9 @@ class InternetTab(QWidget):
                     animated=False,
                 )
 
+            card.set_priority_enabled(
+                not self._change_pending and interface_id in self.priorities
+            )
             self.connections_layout.insertWidget(
                 position,
                 card,
@@ -2974,8 +3027,8 @@ class InternetTab(QWidget):
         self,
         enabled: bool,
     ) -> None:
-        for card in self.cards.values():
-            card.set_priority_enabled(enabled)
+        for interface_id, card in self.cards.items():
+            card.set_priority_enabled(enabled and interface_id in self.priorities)
 
     @staticmethod
     def _build_api_priority_map(
@@ -3016,6 +3069,7 @@ class InternetTab(QWidget):
     def clear(self) -> None:
         self.clear_cards()
         self._clear_management_items()
+        self.priorities = {}
         self.api_priorities = {}
         self._confirmed_priorities = {}
         self._change_pending = False
@@ -3082,25 +3136,12 @@ class InternetTab(QWidget):
             ),
         )
 
-        count = max(
-            1,
-            len(ordered),
-        )
+        count = max(1, len(self.priorities))
 
-        for position, interface_id in enumerate(
-            ordered
-        ):
-            card = self.cards[
-                interface_id
-            ]
-            card.set_priority_options(
-                count
-            )
-            card.set_priority(
-                self.priorities[
-                    interface_id
-                ]
-            )
+        for position, interface_id in enumerate(ordered):
+            card = self.cards[interface_id]
+            card.set_priority_options(count)
+            card.set_priority(self.priorities.get(interface_id, 0))
             self.connections_layout.insertWidget(
                 position,
                 card,

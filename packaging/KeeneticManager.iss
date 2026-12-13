@@ -1,5 +1,5 @@
 #define MyAppName "Keenetic Manager"
-#define MyAppVersion "1.1.0-rc3"
+#define MyAppVersion "1.1.0-rc4"
 #define MyAppPublisher "Keenetic Manager"
 #define MyAppExeName "KeeneticManager.exe"
 

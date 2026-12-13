@@ -8,14 +8,14 @@
 
 ## Скачать
 
-**[v1.1.0-rc3 · предрелиз](https://github.com/lordcom68-hue/KeeneticManager/releases/tag/v1.1.0-rc3)**
+**[v1.1.0-rc4 · предрелиз](https://github.com/lordcom68-hue/KeeneticManager/releases/tag/v1.1.0-rc4)**
 
 | Файл | Как использовать |
 | --- | --- |
-| **[Portable ZIP](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc3/KeeneticManager-1.1.0-rc3-portable.zip)** | Без установки. Распакуйте **весь** архив в отдельную папку и запустите `KeeneticManager.exe`. |
-| [Установщик EXE](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc3/KeeneticManager-1.1.0-rc3-Setup.exe) | Устанавливает **Keenetic Manager Preview** отдельно от обычной версии; папка и ярлык на рабочем столе выбираются в мастере. |
-| [Исходники ZIP](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc3/KeeneticManager-1.1.0-rc3-source.zip) | Для чтения кода и [самостоятельной сборки](BUILD.md). Для обычного запуска не нужен. |
-| [Контрольные суммы SHA-256](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc3/SHA256SUMS.txt) | Чтобы проверить, что скачанный файл совпадает с опубликованным. |
+| **[Portable ZIP](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc4/KeeneticManager-1.1.0-rc4-portable.zip)** | Без установки. Распакуйте **весь** архив в отдельную папку и запустите `KeeneticManager.exe`. |
+| [Установщик EXE](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc4/KeeneticManager-1.1.0-rc4-Setup.exe) | Устанавливает **Keenetic Manager Preview** отдельно от обычной версии; папка и ярлык на рабочем столе выбираются в мастере. |
+| [Исходники ZIP](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc4/KeeneticManager-1.1.0-rc4-source.zip) | Для чтения кода и [самостоятельной сборки](BUILD.md). Для обычного запуска не нужен. |
+| [Контрольные суммы SHA-256](https://github.com/lordcom68-hue/KeeneticManager/releases/download/v1.1.0-rc4/SHA256SUMS.txt) | Чтобы проверить, что скачанный файл совпадает с опубликованным. |
 
 Для portable и установщика Python отдельно ставить не нужно. Если пробуете впервые, начните с **portable**: тестовые данные появятся рядом с программой в папке `data`. Сборки не подписаны; Windows может показать предупреждение SmartScreen.
 
@@ -26,6 +26,14 @@
 ![Светлый системный монитор Keenetic Manager 1.1.0-rc1 с демонстрационным роутером](docs/screenshots/current-light.png)
 
 [Старый интерфейс, светлая и тёмная темы нового](docs/screenshots/README.md). На снимках тестовые данные, не сеть пользователя.
+
+## Что нового в 1.1.0-rc4
+
+- **Что изменится?** Перед выбором режима видны затронутые Wi-Fi и Wireless ISP, текущий маршрут и риск обрыва.
+- **Проверить доступность.** Локальный адрес и KeenDNS проверяются отдельно, без входа и без изменения истории мониторинга.
+- Исправлены повторное подключение, выбор LAN-порта, экспорт журнала и обработка повреждённого каталога прошивок.
+
+[Все изменения и результаты проверок RC4](docs/release_notes/RELEASE_NOTES_1.1.0-rc4.md) · [Предыдущий выпуск RC3](https://github.com/lordcom68-hue/KeeneticManager/releases/tag/v1.1.0-rc3)
 
 ## Что нового в 1.1.0-rc3
 
@@ -58,7 +66,7 @@
 
 - [Руководство пользователя](docs/USER_GUIDE_RU.md): подключение, мониторинг, диагностика и данные.
 - [История доступности](docs/AVAILABILITY_PREVIEW_RU.md): что означают статусы и когда ведётся журнал.
-- [Примечания к выпуску](docs/release_notes/RELEASE_NOTES_1.1.0-rc3.md) и [все релизы](https://github.com/lordcom68-hue/KeeneticManager/releases), включая старые версии.
+- [Примечания к выпуску](docs/release_notes/RELEASE_NOTES_1.1.0-rc4.md) и [все релизы](https://github.com/lordcom68-hue/KeeneticManager/releases), включая старые версии.
 - [Сборка, устройство проекта и дорожная карта](docs/README.md).
 
 Нашли ошибку? [Создайте Issue](https://github.com/lordcom68-hue/KeeneticManager/issues) и укажите версию программы, модель и версию KeeneticOS, способ подключения и шаги до сбоя. Не публикуйте диагностический архив без проверки: в снимках могут остаться локальные адреса и данные устройств.

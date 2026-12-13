@@ -200,6 +200,94 @@ class RouterSelfCheckServiceTests(unittest.TestCase):
                 by_key["compatibility_profile"].summary,
             )
 
+    def test_monitor_self_check_respects_profile_routes_and_local_https_on_retry(self) -> None:
+        local = "https://[fd00::1]:8443"
+        remote = "https://router.example:8444"
+        for mode, allowed, skipped_key in (
+            ("local", [local], "keendns_https"),
+            ("keendns", [remote], "local_http"),
+            ("auto", [local, remote], ""),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                FakeProbeTransport.created.clear()
+                monitor = RouterMonitor({
+                    "id": 19, "local_ip": local, "keendns": "router.example:8444",
+                    "connection_mode": mode,
+                })
+                client = FakeClient(successful_result())
+                service = RouterSelfCheckService(
+                    client, router_id=19, path=Path(directory) / "self_check.json",
+                    transport_factory=FakeProbeTransport,
+                )
+                with patch(
+                    "core.router_action_dispatcher.RouterSelfCheckService", return_value=service,
+                ):
+                    monitor.process_action(
+                        client=client, action_type="router_self_check", payload=None,
+                    )
+                    self.assertEqual([item.base_url for item in FakeProbeTransport.created], allowed)
+                    checks = {item.key: item for item in service.load_latest().checks}
+                    if local in allowed:
+                        self.assertIn("HTTPS", checks["local_http"].title)
+                    if skipped_key:
+                        self.assertEqual(checks[skipped_key].status, "skipped")
+                        self.assertIn("профил", checks[skipped_key].summary)
+                        FakeProbeTransport.created.clear()
+                        monitor.process_action(
+                            client=client, action_type="router_self_check", payload=(skipped_key,),
+                        )
+                        self.assertEqual(FakeProbeTransport.created, [])
+
+    def test_invalid_saved_endpoint_does_not_create_a_probe_transport(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            service = RouterSelfCheckService(
+                FakeClient(successful_result()), router_id=9,
+                path=Path(directory) / "self_check.json", transport_factory=FakeProbeTransport,
+            )
+            result = service.run(local_ip="not-an-ip", keendns="router.example:bad")
+            self.assertEqual(FakeProbeTransport.created, [])
+            channels = [c for c in result.checks if c.key in {"local_http", "keendns_https"}]
+            self.assertEqual([c.status for c in channels], ["skipped", "skipped"])
+
+    def test_problem_retry_replaces_the_whole_snapshot_group_on_failure_and_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient(successful_result())
+            service = RouterSelfCheckService(
+                client, router_id=12, path=Path(directory) / "self_check.json",
+                transport_factory=FakeProbeTransport,
+            )
+            args = {"local_ip": "192.0.2.1", "keendns": ""}
+            client.result.system_data = None
+            first = service.run(**args)
+            self.assertEqual(first.problem_keys, ("system_data",))
+            client.result = RuntimeError("interrupted")
+            failed = service.run(**args, check_keys=first.problem_keys)
+            self.assertIn("snapshot_data", failed.problem_keys)
+            self.assertNotIn("system_data", failed.problem_keys)
+            client.result = successful_result()
+            recovered = service.run(**args, check_keys=failed.problem_keys)
+            self.assertEqual(recovered.overall_status, "passed")
+            self.assertEqual(recovered.problem_keys, ())
+            self.assertNotIn("snapshot_data", [item.key for item in recovered.checks])
+            self.assertIn("local_http", [item.key for item in recovered.checks])
+
+    def test_retry_skipping_a_now_disabled_route_does_not_claim_it_was_fixed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            FakeProbeTransport.failures = {"KeenDNS": requests.Timeout("temporary")}
+            service = RouterSelfCheckService(
+                FakeClient(successful_result()), router_id=7,
+                path=Path(directory) / "self_check.json", transport_factory=FakeProbeTransport,
+            )
+            args = {"local_ip": "192.0.2.1", "keendns": "router.example"}
+            first = service.run(**args)
+            self.assertEqual(first.problem_keys, ("keendns_https",))
+            FakeProbeTransport.created.clear()
+            retry = service.run(**args, check_keys=first.problem_keys, connection_mode="local")
+            self.assertEqual(FakeProbeTransport.created, [])
+            self.assertEqual(retry.resolved_count, 0)
+            result = next(item for item in retry.checks if item.key == "keendns_https")
+            self.assertEqual((result.status, result.change), ("skipped", "changed"))
+
     def test_optional_features_do_not_raise_compatibility_warning(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             profile = compatibility_profile(

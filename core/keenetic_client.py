@@ -347,9 +347,8 @@ class KeeneticClient(WiredTopology):
                     connection_type=connection_type,
                 )
 
-                self.version_data = (
-                    self.get_version_data()
-                )
+                with self.transport.snapshot_reads():
+                    self.version_data = self.get_version_data()
                 self.capabilities = (
                     RouterCapabilities.from_version_data(
                         self.version_data
@@ -433,7 +432,8 @@ class KeeneticClient(WiredTopology):
             )
 
         try:
-            return self.refresh_service.refresh(force_full=force_full)
+            with self.transport.snapshot_reads():
+                return self.refresh_service.refresh(force_full=force_full)
 
         except KeeneticError as error:
             # Сессия могла истечь или связь могла пропасть.

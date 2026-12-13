@@ -4,13 +4,14 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QItemSelectionModel  # noqa: E402
 from PySide6.QtGui import QCloseEvent  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from core.services.firmware_catalog_service import (  # noqa: E402
     FirmwareCatalogService,
@@ -19,6 +20,7 @@ from core.services.firmware_inspection_service import (  # noqa: E402
     FirmwareInspectionService,
 )
 from tests.test_firmware_inspection_service import build_uimage  # noqa: E402
+from ui.controllers.router_diagnostics_controller import RouterDiagnosticsController  # noqa: E402
 from ui.dialogs.firmware_catalog_dialog import (  # noqa: E402
     FirmwareCatalogDialog,
 )
@@ -56,6 +58,75 @@ class FirmwareCatalogDialogTests(unittest.TestCase):
             self.assertIsNotNone(record)
             records.append(record)
         return service, records
+
+    def test_unreadable_catalog_is_visible_until_refresh_after_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            service, _records = self.make_catalog(Path(directory))
+            original = service.path.read_bytes()
+            service.path.write_bytes(b"{\xff}")
+
+            dialog = FirmwareCatalogDialog(service)
+            self.addCleanup(dialog.deleteLater)
+            self.assertEqual(dialog.table.rowCount(), 0)
+            self.assertIn("UTF-8", dialog.status_label.text())
+            self.assertIn("Файл не изменён", dialog.status_label.text())
+            self.assertTrue(dialog.refresh_button.isEnabled())
+            self.assertTrue(dialog.close_button.isEnabled())
+            for button in (dialog.add_files_button, dialog.import_button, dialog.clear_button):
+                self.assertFalse(button.isEnabled())
+            dialog.search_input.setText("filter")
+            self.assertIn("UTF-8", dialog.status_label.text())
+            self.assertEqual(service.path.read_bytes(), b"{\xff}")
+
+            service.path.write_bytes(original)
+            dialog.search_input.clear()
+            dialog.refresh_button.click()
+            self.assertEqual(dialog.table.rowCount(), 2)
+            self.assertTrue(dialog.add_files_button.isEnabled())
+            self.assertTrue(dialog.import_button.isEnabled())
+            self.assertNotIn("UTF-8", dialog.status_label.text())
+
+    def test_corruption_during_batch_prevents_unsaved_result_being_added(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service, _records = self.make_catalog(root)
+            candidate = self.inspect(root / "candidate.bin", version=b"5.01.C.4.0-1")
+            dialog = FirmwareCatalogDialog(service)
+            self.addCleanup(dialog.deleteLater)
+            dialog.worker_mode = "batch"
+            service.path.write_bytes(b"{\xff}")
+            dialog._worker_completed({"results": [candidate], "errors": []})
+            self.assertIn("UTF-8", dialog.status_label.text())
+            self.assertEqual(dialog.table.rowCount(), 0)
+            self.assertEqual(service.path.read_bytes(), b"{\xff}")
+
+    def test_catalog_failure_does_not_hide_standalone_firmware_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inspection = self.inspect(root / "local.bin")
+            comparison = FirmwareInspectionService.compare(inspection, inspection)
+            check = FirmwareInspectionService.check_for_router(
+                inspection, router_name="Profile", router_model="KN-2311", current_version=""
+            )
+            catalog = FirmwareCatalogService(path=root / "catalog.json")
+            catalog.path.write_bytes(b"{\xff}")
+            window = SimpleNamespace(diagnostic_status_label=QLabel(), _shutdown_in_progress=False)
+            self.addCleanup(window.diagnostic_status_label.deleteLater)
+            module = "ui.controllers.router_diagnostics_controller"
+            with patch(f"{module}.FirmwareCatalogService", return_value=catalog):
+                controller = RouterDiagnosticsController(window)
+
+            for completion, dialog, result in (
+                (controller.firmware_inspection_completed, "FirmwareInspectionDialog", inspection),
+                (controller.firmware_comparison_completed, "FirmwareComparisonDialog", comparison),
+                (controller.firmware_router_check_completed, "FirmwareRouterCheckDialog", check),
+            ):
+                with self.subTest(dialog=dialog), patch(f"{module}.{dialog}") as report:
+                    completion(result)
+                    report.assert_called_once_with(result, window)
+                    report.return_value.exec.assert_called_once_with()
+                    self.assertIn("UTF-8", window.diagnostic_status_label.text())
+                    self.assertEqual(catalog.path.read_bytes(), b"{\xff}")
 
     def test_search_and_type_filters_update_visible_rows(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

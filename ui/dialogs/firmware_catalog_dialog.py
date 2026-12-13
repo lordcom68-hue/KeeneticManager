@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.services.firmware_catalog_service import (
+    FirmwareCatalogReadError,
     FirmwareCatalogRecord,
     FirmwareCatalogService,
 )
@@ -139,6 +140,7 @@ class FirmwareCatalogDialog(QDialog):
         self.service = service
         self.records: list[FirmwareCatalogRecord] = []
         self.visible_records: list[FirmwareCatalogRecord] = []
+        self._catalog_read_error = ""
         self.worker: FirmwareCatalogBatchWorker | None = None
         self.worker_mode = ""
         self.worker_expected_sha256 = ""
@@ -273,7 +275,13 @@ class FirmwareCatalogDialog(QDialog):
         self.reload()
 
     def reload(self) -> None:
-        self.records = self.service.list_records(refresh_file_state=True)
+        try:
+            self.records = self.service.list_records(refresh_file_state=True)
+        except FirmwareCatalogReadError as error:
+            self.records = []
+            self._catalog_read_error = error.recovery_message
+        else:
+            self._catalog_read_error = ""
         self.apply_filters()
 
     def apply_filters(self) -> None:
@@ -381,8 +389,10 @@ class FirmwareCatalogDialog(QDialog):
             record.file_state != "available" for record in self.records
         )
         self.status_label.setText(
-            f"Показано: {len(self.visible_records)} из {len(self.records)}. "
-            f"Недоступных или изменённых файлов: {problem_count}."
+            self._catalog_read_error or (
+                f"Показано: {len(self.visible_records)} из {len(self.records)}. "
+                f"Недоступных или изменённых файлов: {problem_count}."
+            )
         )
         self.update_actions()
 
@@ -420,13 +430,13 @@ class FirmwareCatalogDialog(QDialog):
         self.compare_button.setEnabled(not busy and count == 2)
         self.remove_button.setEnabled(not busy and count >= 1)
         self.clear_button.setEnabled(not busy and bool(self.records))
-        self.add_files_button.setEnabled(not busy)
+        self.add_files_button.setEnabled(not busy and not self._catalog_read_error)
         self.reanalyze_button.setEnabled(
             not busy and selected_file_available
         )
         self.locate_button.setEnabled(not busy and count == 1)
         self.export_button.setEnabled(not busy and bool(self.records))
-        self.import_button.setEnabled(not busy)
+        self.import_button.setEnabled(not busy and not self._catalog_read_error)
         self.refresh_button.setEnabled(not busy)
         self.close_button.setEnabled(not busy)
 
@@ -556,6 +566,7 @@ class FirmwareCatalogDialog(QDialog):
             return
         result = self.service.import_from_file(filename)
         if not result.success:
+            self.reload()
             QMessageBox.warning(
                 self,
                 "Импорт каталога",
@@ -626,20 +637,26 @@ class FirmwareCatalogDialog(QDialog):
         ]
         saved = 0
         mismatch = False
-        if self.worker_mode == "relink":
-            if results:
-                record = self.service.relink_inspection(
-                    self.worker_expected_sha256,
-                    results[0],
-                )
-                saved = 1 if record is not None else 0
-                mismatch = record is None
-        else:
-            for result in results:
-                if self.service.upsert_inspection(result) is not None:
-                    saved += 1
+        try:
+            if self.worker_mode == "relink":
+                if results:
+                    record = self.service.relink_inspection(
+                        self.worker_expected_sha256,
+                        results[0],
+                    )
+                    saved = 1 if record is not None else 0
+                    mismatch = record is None
+            else:
+                for result in results:
+                    if self.service.upsert_inspection(result) is not None:
+                        saved += 1
+        except FirmwareCatalogReadError:
+            self.reload()
+            return
 
         self.reload()
+        if self._catalog_read_error:
+            return
         if mismatch:
             QMessageBox.warning(
                 self,
@@ -712,9 +729,13 @@ class FirmwareCatalogDialog(QDialog):
         if answer != QMessageBox.StandardButton.Yes:
             return
         failed = 0
-        for record in selected:
-            if not self.service.remove(record.sha256):
-                failed += 1
+        try:
+            for record in selected:
+                if not self.service.remove(record.sha256):
+                    failed += 1
+        except FirmwareCatalogReadError:
+            self.reload()
+            return
         self.reload()
         if failed:
             QMessageBox.warning(

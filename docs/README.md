@@ -8,7 +8,7 @@
 | Понять, что изменилось в 1.1.0-rc1 | [Добавлено, переделано, убрано](CHANGES_1.1.0-rc1_RU.md) |
 | Посмотреть порядок разработки и номера рабочих сборок | [История разработки 1.1.0-rc1](DEVELOPMENT_HISTORY_RU.md) |
 | Подготовить диагностический ZIP | [Обезличивание и проверка перед отправкой](DIAGNOSTIC_PRIVACY_RU.md) |
-| Найти описание версии | [Журнал изменений](CHANGELOG.md), [заметки 1.1.0-rc3](release_notes/RELEASE_NOTES_1.1.0-rc3.md), [заметки 1.1.0-rc2](release_notes/RELEASE_NOTES_1.1.0-rc2.md), [заметки 1.1.0-rc1](release_notes/RELEASE_NOTES_1.1.0-rc1.md), [GitHub Releases](https://github.com/lordcom68-hue/KeeneticManager/releases) |
+| Найти описание версии | [Журнал изменений](CHANGELOG.md), [заметки 1.1.0-rc4](release_notes/RELEASE_NOTES_1.1.0-rc4.md), [заметки 1.1.0-rc3](release_notes/RELEASE_NOTES_1.1.0-rc3.md), [заметки 1.1.0-rc2](release_notes/RELEASE_NOTES_1.1.0-rc2.md), [заметки 1.1.0-rc1](release_notes/RELEASE_NOTES_1.1.0-rc1.md), [GitHub Releases](https://github.com/lordcom68-hue/KeeneticManager/releases) |
 | Собрать или доработать программу | [Сборка](../BUILD.md), [архитектура](architecture.md), [границы модулей](MODULARITY_RU.md), [RCI-команды](rci_commands.md) |
 | Узнать планы | [Дорожная карта](ROADMAP.md) |
 

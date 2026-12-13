@@ -10,6 +10,7 @@ from typing import Any
 
 from core.rci import DiagnosticCollector
 from core.services.diagnostics_service import DiagnosticsService
+from core.services.firmware_catalog_service import FirmwareCatalogService
 from core.services.firmware_inspection_service import FirmwareInspectionService
 from tests.test_firmware_inspection_service import build_uimage
 
@@ -187,6 +188,28 @@ class DiagnosticsServiceTests(unittest.TestCase):
                 self.assertFalse(
                     firmware_summary["privacy"]["contains_local_paths"]
                 )
+
+    def test_unreadable_catalog_does_not_prevent_offline_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog = FirmwareCatalogService(path=root / "catalog.json")
+            damaged = b"{\xffstandalone fixture}"
+            catalog.path.write_bytes(damaged)
+            diagnostics = DiagnosticsService(
+                database=FakeDatabase(),  # type: ignore[arg-type]
+                history_root=root / "history",
+                logs_root=root / "logs",
+                firmware_catalog_service=catalog,
+            )
+
+            archive_path = diagnostics.create_offline_archive(destination=root, router_id=12)
+            with zipfile.ZipFile(archive_path) as archive:
+                summary = json.loads(archive.read("firmware_catalog_summary.json"))
+                self.assertIn("manifest.json", archive.namelist())
+            self.assertEqual(summary["records"], [])
+            self.assertIn("UTF-8", summary["read_error"])
+            self.assertNotIn(str(catalog.path), summary["read_error"])
+            self.assertEqual(catalog.path.read_bytes(), damaged)
 
     def test_archive_contains_anonymized_router_self_check(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -476,6 +499,30 @@ class DiagnosticsServiceTests(unittest.TestCase):
                 self.assertEqual(len(attempts), 2)
                 self.assertEqual(live.snapshots, {})
                 self.assertEqual(live.connection_attempts, [{"phase": "current", "success": True}])
+
+    def test_disconnect_before_queued_export_preserves_the_last_confirmed_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = DiagnosticsService(
+                database=FakeDatabase(), history_root=root / "history", logs_root=root / "logs",
+            )
+            collector = DiagnosticCollector()
+            collector.record_snapshot("show/system", {"uptime": 101})
+            cache = service.save_snapshot_cache(router_id=12, collector=collector)
+            before = cache.read_bytes()
+            collector.record_snapshot("show/system", {"uptime": 102})
+            collector.record_snapshot("show/interface", {"partial": True})
+            output = service.create_archive(
+                destination=root / "offline.zip", router_id=12, collector=collector,
+                connection_state={"router_connected": False},
+            )
+            with zipfile.ZipFile(output) as archive:
+                state = json.loads(archive.read("connection_state.json"))
+                self.assertEqual(state["snapshot_source"], "cached")
+                self.assertNotIn("snapshots/show_interface.json", archive.namelist())
+                self.assertEqual(json.loads(archive.read("snapshots/show_system.json"))["uptime"], 101)
+            self.assertEqual(cache.read_bytes(), before)
+            self.assertEqual(collector.snapshots["show/system"]["uptime"], 102)
 
     def test_archive_skips_malformed_attempt_fields_without_losing_valid_rows(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
